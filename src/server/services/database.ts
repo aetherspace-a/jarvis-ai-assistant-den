@@ -1,0 +1,576 @@
+import crypto from 'node:crypto';
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import type { AppConfig } from '../config.ts';
+import type {
+  ConversationMessage,
+  InputModality,
+  JarvisUser,
+  MemoryCategory,
+  MessageRole,
+  ReminderRecord,
+  TtsVoiceName,
+  UserMemory,
+  VoiceMode,
+} from '../types.ts';
+import { log } from '../utils/logger.ts';
+
+export interface UpsertUserInput {
+  telegramUserId: number;
+  username?: string;
+  firstName?: string;
+}
+
+export interface AddMessageInput {
+  telegramUserId: number;
+  chatId: number;
+  role: MessageRole;
+  inputType: InputModality;
+  content: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface UpsertMemoryInput {
+  telegramUserId: number;
+  category: MemoryCategory;
+  memoryKey: string;
+  content: string;
+  importance?: number;
+}
+
+export interface CreateReminderInput {
+  telegramUserId: number;
+  chatId: number;
+  title: string;
+  dueAt?: string | null;
+}
+
+export interface StorageRepository {
+  readonly mode: 'supabase' | 'memory-fallback';
+  upsertUser(input: UpsertUserInput, defaultVoice: TtsVoiceName): Promise<JarvisUser>;
+  updateUserVoiceMode(telegramUserId: number, voiceMode: VoiceMode): Promise<JarvisUser | null>;
+  addMessage(input: AddMessageInput): Promise<ConversationMessage>;
+  getRecentMessages(telegramUserId: number, limit: number): Promise<ConversationMessage[]>;
+  clearConversationHistory(telegramUserId: number): Promise<number>;
+  upsertMemory(input: UpsertMemoryInput): Promise<UserMemory>;
+  listMemories(telegramUserId: number, limit?: number): Promise<UserMemory[]>;
+  deleteMemory(telegramUserId: number, memoryKey: string): Promise<boolean>;
+  createReminder(input: CreateReminderInput): Promise<ReminderRecord>;
+  listReminders(telegramUserId: number, status?: 'pending' | 'completed' | 'all'): Promise<ReminderRecord[]>;
+  completeReminder(telegramUserId: number, titleOrId: string): Promise<ReminderRecord | null>;
+  logIntegrationTask(
+    telegramUserId: number,
+    integrationName: string,
+    action: string,
+    payload: Record<string, unknown>,
+    status: 'queued' | 'completed' | 'failed',
+    result?: Record<string, unknown>,
+  ): Promise<void>;
+}
+
+class InMemoryStorageRepository implements StorageRepository {
+  readonly mode = 'memory-fallback' as const;
+  private readonly users = new Map<number, JarvisUser>();
+  private readonly messages: ConversationMessage[] = [];
+  private readonly memories = new Map<string, UserMemory>();
+  private readonly reminders: ReminderRecord[] = [];
+
+  async upsertUser(input: UpsertUserInput, defaultVoice: TtsVoiceName): Promise<JarvisUser> {
+    const now = new Date().toISOString();
+    const existing = this.users.get(input.telegramUserId);
+    if (existing) {
+      const updated: JarvisUser = {
+        ...existing,
+        username: input.username ?? existing.username,
+        firstName: input.firstName ?? existing.firstName,
+        updatedAt: now,
+      };
+      this.users.set(input.telegramUserId, updated);
+      return updated;
+    }
+
+    const created: JarvisUser = {
+      telegramUserId: input.telegramUserId,
+      username: input.username ?? null,
+      firstName: input.firstName ?? null,
+      voiceMode: 'auto',
+      preferredVoice: defaultVoice,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.users.set(input.telegramUserId, created);
+    return created;
+  }
+
+  async updateUserVoiceMode(
+    telegramUserId: number,
+    voiceMode: VoiceMode,
+  ): Promise<JarvisUser | null> {
+    const existing = this.users.get(telegramUserId);
+    if (!existing) {
+      return null;
+    }
+    const updated: JarvisUser = {
+      ...existing,
+      voiceMode,
+      updatedAt: new Date().toISOString(),
+    };
+    this.users.set(telegramUserId, updated);
+    return updated;
+  }
+
+  async addMessage(input: AddMessageInput): Promise<ConversationMessage> {
+    const msg: ConversationMessage = {
+      id: crypto.randomUUID(),
+      telegramUserId: input.telegramUserId,
+      chatId: input.chatId,
+      role: input.role,
+      inputType: input.inputType,
+      content: input.content,
+      metadata: input.metadata ?? {},
+      createdAt: new Date().toISOString(),
+    };
+    this.messages.push(msg);
+    if (this.messages.length > 500) {
+      this.messages.splice(0, this.messages.length - 500);
+    }
+    return msg;
+  }
+
+  async getRecentMessages(
+    telegramUserId: number,
+    limit: number,
+  ): Promise<ConversationMessage[]> {
+    return this.messages
+      .filter((m) => m.telegramUserId === telegramUserId)
+      .slice(-Math.max(1, limit));
+  }
+
+  async clearConversationHistory(telegramUserId: number): Promise<number> {
+    let removed = 0;
+    for (let i = this.messages.length - 1; i >= 0; i -= 1) {
+      if (this.messages[i].telegramUserId === telegramUserId) {
+        this.messages.splice(i, 1);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
+  async upsertMemory(input: UpsertMemoryInput): Promise<UserMemory> {
+    const compositeKey = `${input.telegramUserId}:${input.memoryKey.toLowerCase()}`;
+    const existing = this.memories.get(compositeKey);
+    const now = new Date().toISOString();
+    const record: UserMemory = {
+      id: existing?.id ?? crypto.randomUUID(),
+      telegramUserId: input.telegramUserId,
+      category: input.category,
+      memoryKey: input.memoryKey.toLowerCase(),
+      content: input.content,
+      importance: Math.min(5, Math.max(1, input.importance ?? 3)),
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+    };
+    this.memories.set(compositeKey, record);
+    return record;
+  }
+
+  async listMemories(telegramUserId: number, limit: number = 25): Promise<UserMemory[]> {
+    return Array.from(this.memories.values())
+      .filter((m) => m.telegramUserId === telegramUserId)
+      .sort((a, b) => b.importance - a.importance || b.updatedAt.localeCompare(a.updatedAt))
+      .slice(0, limit);
+  }
+
+  async deleteMemory(telegramUserId: number, memoryKey: string): Promise<boolean> {
+    const compositeKey = `${telegramUserId}:${memoryKey.toLowerCase()}`;
+    return this.memories.delete(compositeKey);
+  }
+
+  async createReminder(input: CreateReminderInput): Promise<ReminderRecord> {
+    const record: ReminderRecord = {
+      id: crypto.randomUUID(),
+      telegramUserId: input.telegramUserId,
+      chatId: input.chatId,
+      title: input.title,
+      dueAt: input.dueAt ?? null,
+      status: 'pending',
+      createdAt: new Date().toISOString(),
+    };
+    this.reminders.push(record);
+    return record;
+  }
+
+  async listReminders(
+    telegramUserId: number,
+    status: 'pending' | 'completed' | 'all' = 'pending',
+  ): Promise<ReminderRecord[]> {
+    return this.reminders
+      .filter((r) => r.telegramUserId === telegramUserId)
+      .filter((r) => status === 'all' || r.status === status)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  async completeReminder(
+    telegramUserId: number,
+    titleOrId: string,
+  ): Promise<ReminderRecord | null> {
+    const needle = titleOrId.trim().toLowerCase();
+    const match = this.reminders.find(
+      (r) =>
+        r.telegramUserId === telegramUserId &&
+        r.status === 'pending' &&
+        (r.id.toLowerCase() === needle || r.title.toLowerCase().includes(needle)),
+    );
+    if (!match) {
+      return null;
+    }
+    match.status = 'completed';
+    return match;
+  }
+
+  async logIntegrationTask(): Promise<void> {
+    // No-op in in-memory fallback
+  }
+}
+
+class SupabaseStorageRepository implements StorageRepository {
+  readonly mode = 'supabase' as const;
+  private readonly client: SupabaseClient;
+
+  constructor(supabaseUrl: string, serviceRoleKey: string) {
+    this.client = createClient(supabaseUrl, serviceRoleKey, {
+      auth: {
+        autoRefreshToken: false,
+        persistSession: false,
+      },
+    });
+  }
+
+  async upsertUser(input: UpsertUserInput, defaultVoice: TtsVoiceName): Promise<JarvisUser> {
+    const { data: existing, error: fetchError } = await this.client
+      .from('users')
+      .select('*')
+      .eq('telegram_user_id', input.telegramUserId)
+      .maybeSingle();
+
+    if (fetchError) {
+      throw new Error(`Supabase user lookup failed: ${fetchError.message}`);
+    }
+
+    const now = new Date().toISOString();
+    const payload = {
+      telegram_user_id: input.telegramUserId,
+      username: input.username ?? existing?.username ?? null,
+      first_name: input.firstName ?? existing?.first_name ?? null,
+      voice_mode: existing?.voice_mode ?? 'auto',
+      preferred_voice: existing?.preferred_voice ?? defaultVoice,
+      created_at: existing?.created_at ?? now,
+      updated_at: now,
+    };
+
+    const { data, error } = await this.client
+      .from('users')
+      .upsert(payload, { onConflict: 'telegram_user_id' })
+      .select('*')
+      .single();
+
+    if (error || !data) {
+      throw new Error(`Supabase user upsert failed: ${error?.message ?? 'no data'}`);
+    }
+
+    return mapUserRow(data);
+  }
+
+  async updateUserVoiceMode(
+    telegramUserId: number,
+    voiceMode: VoiceMode,
+  ): Promise<JarvisUser | null> {
+    const { data, error } = await this.client
+      .from('users')
+      .update({
+        voice_mode: voiceMode,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('telegram_user_id', telegramUserId)
+      .select('*')
+      .maybeSingle();
+
+    if (error) {
+      throw new Error(`Supabase voice mode update failed: ${error.message}`);
+    }
+    return data ? mapUserRow(data) : null;
+  }
+
+  async addMessage(input: AddMessageInput): Promise<ConversationMessage> {
+    const { data, error } = await this.client
+      .from('conversation_messages')
+      .insert({
+        telegram_user_id: input.telegramUserId,
+        chat_id: input.chatId,
+        role: input.role,
+        input_type: input.inputType,
+        content: input.content,
+        metadata: input.metadata ?? {},
+      })
+      .select('*')
+      .single();
+
+    if (error || !data) {
+      throw new Error(`Supabase message insert failed: ${error?.message ?? 'no data'}`);
+    }
+
+    return mapMessageRow(data);
+  }
+
+  async getRecentMessages(
+    telegramUserId: number,
+    limit: number,
+  ): Promise<ConversationMessage[]> {
+    const { data, error } = await this.client
+      .from('conversation_messages')
+      .select('*')
+      .eq('telegram_user_id', telegramUserId)
+      .order('created_at', { ascending: false })
+      .limit(Math.max(1, limit));
+
+    if (error) {
+      throw new Error(`Supabase message fetch failed: ${error.message}`);
+    }
+
+    return (data ?? []).reverse().map(mapMessageRow);
+  }
+
+  async clearConversationHistory(telegramUserId: number): Promise<number> {
+    const { data, error } = await this.client
+      .from('conversation_messages')
+      .delete()
+      .eq('telegram_user_id', telegramUserId)
+      .select('id');
+
+    if (error) {
+      throw new Error(`Supabase history clear failed: ${error.message}`);
+    }
+    return data?.length ?? 0;
+  }
+
+  async upsertMemory(input: UpsertMemoryInput): Promise<UserMemory> {
+    const cleanKey = input.memoryKey.trim().toLowerCase().slice(0, 100);
+    const { data, error } = await this.client
+      .from('user_memories')
+      .upsert(
+        {
+          telegram_user_id: input.telegramUserId,
+          category: input.category,
+          memory_key: cleanKey,
+          content: input.content.trim().slice(0, 1000),
+          importance: Math.min(5, Math.max(1, input.importance ?? 3)),
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'telegram_user_id,memory_key' },
+      )
+      .select('*')
+      .single();
+
+    if (error || !data) {
+      throw new Error(`Supabase memory upsert failed: ${error?.message ?? 'no data'}`);
+    }
+
+    return mapMemoryRow(data);
+  }
+
+  async listMemories(telegramUserId: number, limit: number = 25): Promise<UserMemory[]> {
+    const { data, error } = await this.client
+      .from('user_memories')
+      .select('*')
+      .eq('telegram_user_id', telegramUserId)
+      .order('importance', { ascending: false })
+      .order('updated_at', { ascending: false })
+      .limit(limit);
+
+    if (error) {
+      throw new Error(`Supabase memory list failed: ${error.message}`);
+    }
+
+    return (data ?? []).map(mapMemoryRow);
+  }
+
+  async deleteMemory(telegramUserId: number, memoryKey: string): Promise<boolean> {
+    const { data, error } = await this.client
+      .from('user_memories')
+      .delete()
+      .eq('telegram_user_id', telegramUserId)
+      .eq('memory_key', memoryKey.trim().toLowerCase())
+      .select('id');
+
+    if (error) {
+      throw new Error(`Supabase memory delete failed: ${error.message}`);
+    }
+    return (data?.length ?? 0) > 0;
+  }
+
+  async createReminder(input: CreateReminderInput): Promise<ReminderRecord> {
+    const { data, error } = await this.client
+      .from('reminders')
+      .insert({
+        telegram_user_id: input.telegramUserId,
+        chat_id: input.chatId,
+        title: input.title.trim().slice(0, 280),
+        due_at: input.dueAt ?? null,
+        status: 'pending',
+      })
+      .select('*')
+      .single();
+
+    if (error || !data) {
+      throw new Error(`Supabase reminder insert failed: ${error?.message ?? 'no data'}`);
+    }
+
+    return mapReminderRow(data);
+  }
+
+  async listReminders(
+    telegramUserId: number,
+    status: 'pending' | 'completed' | 'all' = 'pending',
+  ): Promise<ReminderRecord[]> {
+    let query = this.client
+      .from('reminders')
+      .select('*')
+      .eq('telegram_user_id', telegramUserId)
+      .order('created_at', { ascending: false })
+      .limit(25);
+
+    if (status !== 'all') {
+      query = query.eq('status', status);
+    }
+
+    const { data, error } = await query;
+    if (error) {
+      throw new Error(`Supabase reminder list failed: ${error.message}`);
+    }
+
+    return (data ?? []).map(mapReminderRow);
+  }
+
+  async completeReminder(
+    telegramUserId: number,
+    titleOrId: string,
+  ): Promise<ReminderRecord | null> {
+    const pending = await this.listReminders(telegramUserId, 'pending');
+    const needle = titleOrId.trim().toLowerCase();
+    const target = pending.find(
+      (r) => r.id.toLowerCase() === needle || r.title.toLowerCase().includes(needle),
+    );
+    if (!target) {
+      return null;
+    }
+
+    const { data, error } = await this.client
+      .from('reminders')
+      .update({ status: 'completed' })
+      .eq('id', target.id)
+      .eq('telegram_user_id', telegramUserId)
+      .select('*')
+      .single();
+
+    if (error || !data) {
+      throw new Error(`Supabase reminder complete failed: ${error?.message ?? 'no data'}`);
+    }
+
+    return mapReminderRow(data);
+  }
+
+  async logIntegrationTask(
+    telegramUserId: number,
+    integrationName: string,
+    action: string,
+    payload: Record<string, unknown>,
+    status: 'queued' | 'completed' | 'failed',
+    result?: Record<string, unknown>,
+  ): Promise<void> {
+    const { error } = await this.client.from('integration_tasks').insert({
+      telegram_user_id: telegramUserId,
+      integration_name: integrationName,
+      action,
+      payload,
+      status,
+      result: result ?? null,
+    });
+    if (error) {
+      log('warn', 'supabase_integration_task_log_failed', { message: error.message });
+    }
+  }
+}
+
+function mapUserRow(row: Record<string, unknown>): JarvisUser {
+  return {
+    telegramUserId: Number(row.telegram_user_id),
+    username: (row.username as string | null) ?? null,
+    firstName: (row.first_name as string | null) ?? null,
+    voiceMode: (row.voice_mode as VoiceMode) ?? 'auto',
+    preferredVoice: (row.preferred_voice as TtsVoiceName) ?? 'Charon',
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+function mapMessageRow(row: Record<string, unknown>): ConversationMessage {
+  return {
+    id: String(row.id),
+    telegramUserId: Number(row.telegram_user_id),
+    chatId: Number(row.chat_id),
+    role: row.role as MessageRole,
+    inputType: row.input_type as InputModality,
+    content: String(row.content),
+    metadata: (row.metadata as Record<string, unknown>) ?? {},
+    createdAt: String(row.created_at),
+  };
+}
+
+function mapMemoryRow(row: Record<string, unknown>): UserMemory {
+  return {
+    id: String(row.id),
+    telegramUserId: Number(row.telegram_user_id),
+    category: row.category as MemoryCategory,
+    memoryKey: String(row.memory_key),
+    content: String(row.content),
+    importance: Number(row.importance ?? 3),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+function mapReminderRow(row: Record<string, unknown>): ReminderRecord {
+  return {
+    id: String(row.id),
+    telegramUserId: Number(row.telegram_user_id),
+    chatId: Number(row.chat_id),
+    title: String(row.title),
+    dueAt: (row.due_at as string | null) ?? null,
+    status: row.status as ReminderRecord['status'],
+    createdAt: String(row.created_at),
+  };
+}
+
+let cachedRepo: StorageRepository | null = null;
+
+export function getStorageRepository(config: AppConfig): StorageRepository {
+  if (cachedRepo) {
+    return cachedRepo;
+  }
+
+  if (config.supabaseUrl && config.supabaseServiceRoleKey) {
+    cachedRepo = new SupabaseStorageRepository(
+      config.supabaseUrl,
+      config.supabaseServiceRoleKey,
+    );
+    return cachedRepo;
+  }
+
+  log('warn', 'supabase_not_configured_using_memory_fallback');
+  cachedRepo = new InMemoryStorageRepository();
+  return cachedRepo;
+}
+
+export function createInMemoryStorageForTests(): StorageRepository {
+  return new InMemoryStorageRepository();
+}
