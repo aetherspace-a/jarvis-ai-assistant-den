@@ -233,17 +233,29 @@ class InMemoryStorageRepository implements StorageRepository {
   }
 }
 
-class SupabaseStorageRepository implements StorageRepository {
+const USER_CACHE_TTL_MS = 5 * 60_000;
+const USER_COLUMNS =
+  'telegram_user_id, username, first_name, voice_mode, preferred_voice, created_at, updated_at';
+const MESSAGE_COLUMNS =
+  'id, telegram_user_id, chat_id, role, input_type, content, metadata, created_at';
+const MEMORY_COLUMNS =
+  'id, telegram_user_id, category, memory_key, content, importance, created_at, updated_at';
+const REMINDER_COLUMNS = 'id, telegram_user_id, chat_id, title, due_at, status, created_at';
+
+export class SupabaseStorageRepository implements StorageRepository {
   readonly mode = 'supabase' as const;
   private readonly client: SupabaseClient;
+  private readonly userCache = new Map<number, { user: JarvisUser; cachedAt: number }>();
 
-  constructor(supabaseUrl: string, serviceRoleKey: string) {
-    this.client = createClient(supabaseUrl, serviceRoleKey, {
-      auth: {
-        autoRefreshToken: false,
-        persistSession: false,
-      },
-    });
+  constructor(supabaseUrl: string, serviceRoleKey: string, clientOverride?: SupabaseClient) {
+    this.client =
+      clientOverride ??
+      createClient(supabaseUrl, serviceRoleKey, {
+        auth: {
+          autoRefreshToken: false,
+          persistSession: false,
+        },
+      });
   }
 
   private fail(operation: string, message: string, meta?: Record<string, unknown>): never {
@@ -256,14 +268,37 @@ class SupabaseStorageRepository implements StorageRepository {
   }
 
   async upsertUser(input: UpsertUserInput, defaultVoice: TtsVoiceName): Promise<JarvisUser> {
+    const cached = this.userCache.get(input.telegramUserId);
+    const nextUsername = input.username ?? null;
+    const nextFirstName = input.firstName ?? null;
+    if (cached && Date.now() - cached.cachedAt < USER_CACHE_TTL_MS) {
+      const profileUnchanged =
+        (nextUsername === null || cached.user.username === nextUsername) &&
+        (nextFirstName === null || cached.user.firstName === nextFirstName);
+      if (profileUnchanged) {
+        return cached.user;
+      }
+    }
+
     const { data: existing, error: fetchError } = await this.client
       .from('users')
-      .select('*')
+      .select(USER_COLUMNS)
       .eq('telegram_user_id', input.telegramUserId)
       .maybeSingle();
 
     if (fetchError) {
       this.fail('user_lookup', fetchError.message, { telegramUserId: input.telegramUserId });
+    }
+
+    if (existing) {
+      const mapped = mapUserRow(existing);
+      const needsProfileUpdate =
+        (nextUsername !== null && mapped.username !== nextUsername) ||
+        (nextFirstName !== null && mapped.firstName !== nextFirstName);
+      if (!needsProfileUpdate) {
+        this.userCache.set(input.telegramUserId, { user: mapped, cachedAt: Date.now() });
+        return mapped;
+      }
     }
 
     const now = new Date().toISOString();
@@ -280,7 +315,7 @@ class SupabaseStorageRepository implements StorageRepository {
     const { data, error } = await this.client
       .from('users')
       .upsert(payload, { onConflict: 'telegram_user_id' })
-      .select('*')
+      .select(USER_COLUMNS)
       .single();
 
     if (error || !data) {
@@ -289,7 +324,9 @@ class SupabaseStorageRepository implements StorageRepository {
       });
     }
 
-    return mapUserRow(data);
+    const user = mapUserRow(data);
+    this.userCache.set(input.telegramUserId, { user, cachedAt: Date.now() });
+    return user;
   }
 
   async updateUserVoiceMode(
@@ -303,13 +340,19 @@ class SupabaseStorageRepository implements StorageRepository {
         updated_at: new Date().toISOString(),
       })
       .eq('telegram_user_id', telegramUserId)
-      .select('*')
+      .select(USER_COLUMNS)
       .maybeSingle();
 
     if (error) {
       this.fail('voice_mode_update', error.message, { telegramUserId });
     }
-    return data ? mapUserRow(data) : null;
+    if (!data) {
+      this.userCache.delete(telegramUserId);
+      return null;
+    }
+    const user = mapUserRow(data);
+    this.userCache.set(telegramUserId, { user, cachedAt: Date.now() });
+    return user;
   }
 
   async addMessage(input: AddMessageInput): Promise<ConversationMessage> {
@@ -323,7 +366,7 @@ class SupabaseStorageRepository implements StorageRepository {
         content: input.content,
         metadata: input.metadata ?? {},
       })
-      .select('*')
+      .select(MESSAGE_COLUMNS)
       .single();
 
     if (error || !data) {
@@ -342,7 +385,7 @@ class SupabaseStorageRepository implements StorageRepository {
   ): Promise<ConversationMessage[]> {
     const { data, error } = await this.client
       .from('conversation_messages')
-      .select('*')
+      .select(MESSAGE_COLUMNS)
       .eq('telegram_user_id', telegramUserId)
       .order('created_at', { ascending: false })
       .limit(Math.max(1, limit));
@@ -382,7 +425,7 @@ class SupabaseStorageRepository implements StorageRepository {
         },
         { onConflict: 'telegram_user_id,memory_key' },
       )
-      .select('*')
+      .select(MEMORY_COLUMNS)
       .single();
 
     if (error || !data) {
@@ -398,7 +441,7 @@ class SupabaseStorageRepository implements StorageRepository {
   async listMemories(telegramUserId: number, limit: number = 25): Promise<UserMemory[]> {
     const { data, error } = await this.client
       .from('user_memories')
-      .select('*')
+      .select(MEMORY_COLUMNS)
       .eq('telegram_user_id', telegramUserId)
       .order('importance', { ascending: false })
       .order('updated_at', { ascending: false })
@@ -435,7 +478,7 @@ class SupabaseStorageRepository implements StorageRepository {
         due_at: input.dueAt ?? null,
         status: 'pending',
       })
-      .select('*')
+      .select(REMINDER_COLUMNS)
       .single();
 
     if (error || !data) {
@@ -453,10 +496,10 @@ class SupabaseStorageRepository implements StorageRepository {
   ): Promise<ReminderRecord[]> {
     let query = this.client
       .from('reminders')
-      .select('*')
+      .select(REMINDER_COLUMNS)
       .eq('telegram_user_id', telegramUserId)
       .order('created_at', { ascending: false })
-      .limit(25);
+      .limit(20);
 
     if (status !== 'all') {
       query = query.eq('status', status);
@@ -488,7 +531,7 @@ class SupabaseStorageRepository implements StorageRepository {
       .update({ status: 'completed' })
       .eq('id', target.id)
       .eq('telegram_user_id', telegramUserId)
-      .select('*')
+      .select(REMINDER_COLUMNS)
       .single();
 
     if (error || !data) {
@@ -534,7 +577,7 @@ function mapUserRow(row: Record<string, unknown>): JarvisUser {
     username: (row.username as string | null) ?? null,
     firstName: (row.first_name as string | null) ?? null,
     voiceMode: (row.voice_mode as VoiceMode) ?? 'auto',
-    preferredVoice: (row.preferred_voice as TtsVoiceName) ?? 'Charon',
+    preferredVoice: (row.preferred_voice as TtsVoiceName) ?? 'Kore',
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
   };
@@ -610,4 +653,8 @@ export function getStorageRepository(config: AppConfig): StorageRepository {
 
 export function createInMemoryStorageForTests(): StorageRepository {
   return new InMemoryStorageRepository();
+}
+
+export function createSupabaseStorageForTests(client: SupabaseClient): StorageRepository {
+  return new SupabaseStorageRepository('https://test.supabase.co', 'test-key', client);
 }

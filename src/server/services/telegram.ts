@@ -1,8 +1,9 @@
-import { log } from '../utils/logger.ts';
+import { log, logStageTiming } from '../utils/logger.ts';
 import { sanitizeTelegramFilePath } from '../utils/security.ts';
 
 const TELEGRAM_API_BASE = 'https://api.telegram.org';
-const TELEGRAM_HTTP_TIMEOUT_MS = 25_000;
+const TELEGRAM_HTTP_TIMEOUT_MS = 20_000;
+const TELEGRAM_DOWNLOAD_TIMEOUT_MS = 15_000;
 const MAX_TELEGRAM_MESSAGE_CHARS = 4_000;
 
 interface TelegramApiResponse<T> {
@@ -184,6 +185,7 @@ export class TelegramApiClient {
     text: string,
     replyToMessageId?: number,
   ): Promise<void> {
+    const startedAt = Date.now();
     const plainText = formatTelegramPlainText(text);
     const chunks = splitTelegramText(plainText, MAX_TELEGRAM_MESSAGE_CHARS);
     for (let i = 0; i < chunks.length; i += 1) {
@@ -195,6 +197,10 @@ export class TelegramApiClient {
           : {}),
       });
     }
+    logStageTiming('telegram_delivery', Date.now() - startedAt, {
+      channel: 'text',
+      chunks: chunks.length,
+    });
   }
 
   async sendVoiceOrAudio(params: {
@@ -232,6 +238,7 @@ export class TelegramApiClient {
       );
     }
 
+    const startedAt = Date.now();
     const res = await fetch(`${this.baseUrl}/${params.method}`, {
       method: 'POST',
       body: form,
@@ -243,41 +250,68 @@ export class TelegramApiClient {
         `Telegram ${params.method} failed (${data.error_code ?? res.status}): ${data.description ?? 'Unknown error'}`,
       );
     }
+    logStageTiming('telegram_delivery', Date.now() - startedAt, {
+      channel: params.method === 'sendVoice' ? 'voice' : 'audio',
+      bytes: params.buffer.byteLength,
+    });
   }
 
   async downloadTelegramFile(
     fileId: string,
     maxBytes: number,
   ): Promise<{ buffer: Buffer; filePath: string }> {
-    const fileInfo = await this.callJson<{
-      file_id: string;
-      file_size?: number;
-      file_path?: string;
-    }>('getFile', { file_id: fileId });
+    const startedAt = Date.now();
+    try {
+      const fileInfo = await this.callJson<{
+        file_id: string;
+        file_size?: number;
+        file_path?: string;
+      }>('getFile', { file_id: fileId });
 
-    if (fileInfo.file_size && fileInfo.file_size > maxBytes) {
-      throw new Error(
-        `File exceeds maximum allowed size of ${Math.round(maxBytes / (1024 * 1024))} MB.`,
-      );
-    }
-    if (!fileInfo.file_path) {
-      throw new Error('Telegram did not return a downloadable file_path.');
-    }
+      if (fileInfo.file_size && fileInfo.file_size > maxBytes) {
+        throw new Error(
+          `File exceeds maximum allowed size of ${Math.round(maxBytes / (1024 * 1024))} MB.`,
+        );
+      }
+      if (!fileInfo.file_path) {
+        throw new Error('Telegram did not return a downloadable file_path.');
+      }
 
-    const safePath = sanitizeTelegramFilePath(fileInfo.file_path);
-    const downloadUrl = `${TELEGRAM_API_BASE}/file/bot${this.botToken}/${safePath}`;
-    const res = await fetch(downloadUrl, {
-      signal: AbortSignal.timeout(TELEGRAM_HTTP_TIMEOUT_MS),
-    });
-    if (!res.ok) {
-      throw new Error(`Telegram file download failed with HTTP ${res.status}`);
-    }
+      const safePath = sanitizeTelegramFilePath(fileInfo.file_path);
+      const downloadUrl = `${TELEGRAM_API_BASE}/file/bot${this.botToken}/${safePath}`;
+      const res = await fetch(downloadUrl, {
+        signal: AbortSignal.timeout(TELEGRAM_DOWNLOAD_TIMEOUT_MS),
+      });
+      if (!res.ok) {
+        throw new Error(`Telegram file download failed with HTTP ${res.status}`);
+      }
 
-    const arrayBuffer = await res.arrayBuffer();
-    const buffer = Buffer.from(arrayBuffer);
-    if (buffer.byteLength > maxBytes) {
-      throw new Error('Downloaded file exceeds maximum allowed size.');
+      const arrayBuffer = await res.arrayBuffer();
+      const buffer = Buffer.from(arrayBuffer);
+      if (buffer.byteLength === 0) {
+        throw new Error('Downloaded Telegram file was empty.');
+      }
+      if (buffer.byteLength > maxBytes) {
+        throw new Error('Downloaded file exceeds maximum allowed size.');
+      }
+      logStageTiming('audio_download', Date.now() - startedAt, {
+        bytes: buffer.byteLength,
+      });
+      return { buffer, filePath: fileInfo.file_path };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      log('error', 'telegram_file_download_failed', {
+        durationMs: Date.now() - startedAt,
+        error: message,
+      });
+      throw new TelegramFileDownloadError(message);
     }
-    return { buffer, filePath: fileInfo.file_path };
+  }
+}
+
+export class TelegramFileDownloadError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'TelegramFileDownloadError';
   }
 }

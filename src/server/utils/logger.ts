@@ -4,7 +4,8 @@ function sanitizeMeta(meta?: Record<string, unknown>): Record<string, unknown> |
   if (!meta) {
     return undefined;
   }
-  const redactedKeys = /token|secret|key|password|authorization/i;
+  const redactedKeys =
+    /token|secret|key|password|authorization|prompt|transcript|caption|content|reply|messageText|memoryContent/i;
   const output: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(meta)) {
     if (redactedKeys.test(k)) {
@@ -37,4 +38,31 @@ export function log(
   } else {
     console.log(serialized);
   }
+}
+
+export type PipelineStage =
+  | 'telegram_update_received'
+  | 'supabase_user_lookup'
+  | 'memory_retrieval'
+  | 'history_retrieval'
+  | 'reminders_retrieval'
+  | 'audio_download'
+  | 'audio_transcription'
+  | 'file_download'
+  | 'gemini_generation'
+  | 'tool_execution'
+  | 'tts_generation'
+  | 'telegram_delivery'
+  | 'total_processing_time';
+
+export function logStageTiming(
+  stage: PipelineStage,
+  durationMs: number,
+  meta?: Record<string, unknown>,
+): void {
+  log('info', 'jarvis_stage_timing', {
+    stage,
+    durationMs: Math.max(0, Math.round(durationMs)),
+    ...meta,
+  });
 }

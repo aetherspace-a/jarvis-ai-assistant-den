@@ -5,6 +5,8 @@ import {
   buildJarvisSystemInstruction,
   formatMemoriesSummary,
   parseTelegramCommand,
+  selectRelevantIntegrationIds,
+  selectRelevantMemories,
 } from './memory.ts';
 
 test('parseTelegramCommand parses JARVIS slash commands accurately', () => {
@@ -28,9 +30,10 @@ test('in-memory storage persists user, messages, memories, and reminders', async
   const storage = createInMemoryStorageForTests();
   const user = await storage.upsertUser(
     { telegramUserId: 100, firstName: 'Deniel', username: 'deniel' },
-    'Charon',
+    'Kore',
   );
   assert.equal(user.voiceMode, 'auto');
+  assert.equal(user.preferredVoice, 'Kore');
 
   await storage.upsertMemory({
     telegramUserId: 100,
@@ -67,5 +70,39 @@ test('in-memory storage persists user, messages, memories, and reminders', async
   assert.ok(instruction.includes('Review quarterly roadmap'));
   assert.ok(instruction.includes('Write strictly in plain text'));
   assert.ok(instruction.includes('Never say "Certainly!"'));
+  assert.ok(instruction.includes('everyday, conversational English'));
   assert.ok(formatMemoriesSummary(memories).includes('morning_briefing'));
+});
+
+test('selectRelevantMemories prioritizes topic-matching memories over unrelated ones', () => {
+  const now = new Date().toISOString();
+  const memories = Array.from({ length: 12 }, (_, idx) => ({
+    id: `m-${idx}`,
+    telegramUserId: 100,
+    category: 'general' as const,
+    memoryKey: idx === 10 ? 'coffee_preference' : `unrelated_note_${idx}`,
+    content:
+      idx === 10
+        ? 'Drinks black pour-over coffee every morning.'
+        : `Random archive item number ${idx} about gardening.`,
+    importance: idx === 0 ? 5 : 2,
+    createdAt: now,
+    updatedAt: now,
+  }));
+
+  const relevant = selectRelevantMemories('What coffee do I like in the morning?', memories, 4);
+  assert.equal(relevant.length, 4);
+  assert.equal(relevant[0].memoryKey, 'coffee_preference');
+});
+
+test('selectRelevantIntegrationIds skips heavy tools for simple chat and enables them on intent', () => {
+  const smalltalk = selectRelevantIntegrationIds('Hey Jarvis, how are you?', false);
+  assert.equal(smalltalk.size, 0);
+
+  const weather = selectRelevantIntegrationIds("What's the weather in Tokyo today?", false);
+  assert.ok(weather.has('web_research'));
+
+  const reminder = selectRelevantIntegrationIds('Remind me to call Alex at 5pm', false);
+  assert.ok(reminder.has('reminders'));
+  assert.equal(reminder.has('web_research'), false);
 });

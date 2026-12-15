@@ -16,12 +16,12 @@ function makeTestConfig(): AppConfig {
     allowedTelegramUserIds: [424242],
     supabaseUrl: '',
     supabaseServiceRoleKey: '',
-    defaultTtsVoice: 'Charon',
+    defaultTtsVoice: 'Kore',
     rateLimitMaxRequests: 10,
     rateLimitWindowMs: 60_000,
     setupAdminToken: '',
     maxUploadBytes: 15 * 1024 * 1024,
-    historyWindowSize: 16,
+    historyWindowSize: 12,
   };
 }
 

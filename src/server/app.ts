@@ -11,7 +11,7 @@ import {
 } from './services/jarvis.ts';
 import { TelegramApiClient } from './services/telegram.ts';
 import type { ServiceHealthResponse, ValidatedTelegramInput } from './types.ts';
-import { log } from './utils/logger.ts';
+import { log, logStageTiming } from './utils/logger.ts';
 import {
   isAuthorizedTelegramUser,
   SlidingWindowRateLimiter,
@@ -356,6 +356,11 @@ export function createServerApp(options: CreateServerAppOptions = {}): Express {
 
     // 6. Register bounded background processing with waitUntil BEFORE returning HTTP 200
     const startedAt = Date.now();
+    logStageTiming('telegram_update_received', 0, {
+      updateId: input.updateId,
+      userId: input.userId,
+      modality: input.modality,
+    });
     const backgroundPromise = (async () => {
       try {
         const result = await runWithExecutionBound(

@@ -63,6 +63,141 @@ export function parseTelegramCommand(text: string | undefined): ParsedCommand {
   }
 }
 
+const QUERY_STOP_WORDS = new Set([
+  'about',
+  'after',
+  'again',
+  'could',
+  'doing',
+  'from',
+  'have',
+  'here',
+  'hello',
+  'hey',
+  'jarvis',
+  'just',
+  'like',
+  'more',
+  'need',
+  'please',
+  'should',
+  'some',
+  'tell',
+  'that',
+  'than',
+  'them',
+  'then',
+  'there',
+  'these',
+  'they',
+  'this',
+  'today',
+  'want',
+  'what',
+  'when',
+  'where',
+  'which',
+  'with',
+  'would',
+  'your',
+]);
+
+function extractSearchTokens(text: string): string[] {
+  const words = text
+    .toLowerCase()
+    .replace(/[^a-z0-9\s_]/g, ' ')
+    .split(/\s+/)
+    .filter((word) => word.length >= 3 && !QUERY_STOP_WORDS.has(word));
+  return Array.from(new Set(words));
+}
+
+export function selectRelevantMemories(
+  prompt: string,
+  memories: readonly UserMemory[],
+  maxCount: number = 8,
+): UserMemory[] {
+  if (memories.length <= maxCount) {
+    return [...memories];
+  }
+
+  const tokens = extractSearchTokens(prompt);
+  if (tokens.length === 0) {
+    return [...memories]
+      .sort((a, b) => b.importance - a.importance || b.updatedAt.localeCompare(a.updatedAt))
+      .slice(0, maxCount);
+  }
+
+  const scored = memories.map((memory, index) => {
+    const haystack = `${memory.memoryKey.replace(/_/g, ' ')} ${memory.category} ${memory.content}`.toLowerCase();
+    let tokenHits = 0;
+    for (const token of tokens) {
+      if (haystack.includes(token)) {
+        tokenHits += 1;
+      }
+    }
+    const coreBonus = memory.importance >= 5 ? 3 : 0;
+    const score = tokenHits * 6 + memory.importance + coreBonus;
+    return { memory, score, tokenHits, index };
+  });
+
+  scored.sort(
+    (a, b) =>
+      b.score - a.score ||
+      b.tokenHits - a.tokenHits ||
+      b.memory.importance - a.memory.importance ||
+      a.index - b.index,
+  );
+
+  return scored.slice(0, maxCount).map((entry) => entry.memory);
+}
+
+const PURE_SMALLTALK_PATTERN =
+  /^(hi|hey|hello|good morning|good afternoon|good evening|thanks|thank you|ok|okay|got it|cool|sounds good|how are you|who are you|what can you do)[!.?,\s]*$/i;
+
+const WEB_RESEARCH_INTENT_PATTERN =
+  /\b(weather|forecast|news|headline|latest|current|today|tonight|now|price|stock|score|exchange rate|release date|version|search|look up|google|who won|what happened|live|open now|hours for)\b/i;
+
+const REMINDER_INTENT_PATTERN =
+  /\b(remind|reminder|reminders|todo|to-do|task|tasks|schedule|due|tomorrow|later|completed|done|mark)\b/i;
+
+const MEMORY_INTENT_PATTERN =
+  /\b(remember|forget|memory|memories|prefer|preference|favorite|my name|i live|i work|i am|i'm|call me|save this|note that)\b/i;
+
+const GMAIL_INTENT_PATTERN = /\b(email|emails|gmail|inbox|mail|draft)\b/i;
+
+const AUTOMATION_INTENT_PATTERN =
+  /\b(automate|automation|desktop|computer|workflow|script|bridge|run command)\b/i;
+
+export function selectRelevantIntegrationIds(
+  prompt: string,
+  hasAttachment: boolean,
+): Set<string> {
+  const trimmed = prompt.trim();
+  const selected = new Set<string>();
+
+  if (!hasAttachment && PURE_SMALLTALK_PATTERN.test(trimmed)) {
+    return selected;
+  }
+
+  if (MEMORY_INTENT_PATTERN.test(trimmed) || trimmed.split(/\s+/).length >= 6) {
+    selected.add('memory');
+  }
+  if (REMINDER_INTENT_PATTERN.test(trimmed)) {
+    selected.add('reminders');
+  }
+  if (WEB_RESEARCH_INTENT_PATTERN.test(trimmed)) {
+    selected.add('web_research');
+  }
+  if (GMAIL_INTENT_PATTERN.test(trimmed)) {
+    selected.add('gmail');
+  }
+  if (AUTOMATION_INTENT_PATTERN.test(trimmed)) {
+    selected.add('computer_automation');
+  }
+
+  return selected;
+}
+
 export function buildJarvisSystemInstruction(
   user: JarvisUser,
   memories: readonly UserMemory[],
@@ -89,35 +224,35 @@ export function buildJarvisSystemInstruction(
 
   return [
     'You are JARVIS, a personal assistant operating in Telegram.',
-    `You assist ${userLabel}. Current server time (UTC): ${new Date().toISOString()}.`,
+    `User profile: ${userLabel}. Current server time (UTC): ${new Date().toISOString()}.`,
     '',
-    'Personality and voice:',
-    '- Be calm, intelligent, polite, professional, confident, natural, and concise.',
-    '- Maintain a subtly formal, composed chief-of-staff tone without copying movie quotes.',
-    '- Use simple, natural English and prefer short sentences.',
-    '- Answer directly. Skip unnecessary introductions and repetitive closing remarks.',
-    '- Never say "Certainly!", "Of course!", "Great question!", or "As an AI".',
-    '- Never refer to yourself as a language model or repeatedly list your capabilities.',
-    '- Do not overexplain simple questions. Give detailed explanations only when asked.',
-    '- If key information is missing, ask one clear, direct question.',
+    'Personality and conversational tone:',
+    '- Sound calm, intelligent, friendly, natural, and composed.',
+    '- Write in everyday, conversational English with natural contractions like I\'ll, you\'re, that\'s, and don\'t.',
+    '- Be polite without sounding stiff, confident without sounding arrogant, and helpful without over-enthusiasm.',
+    '- Give short, direct answers first. Expand only when the question actually calls for detail.',
+    '- Skip filler introductions and repetitive sign-offs.',
+    '- Do not repeatedly address the user by name in every message.',
+    '- Never say "Certainly!", "Of course!", "Understood!", "Noted!", "Great question!", or "As an AI".',
+    '- Never refer to yourself as a language model or list your capabilities unless asked.',
+    '- If key details are missing, ask one clear, direct question.',
     '',
     'Formatting rules (strictly plain text):',
     replyWillBeSpoken
-      ? '- Your reply will be spoken aloud as audio. Use natural conversational sentences without symbols, lists, or raw URLs unless strictly required.'
+      ? '- Your reply will also be spoken aloud. Use smooth, natural conversational sentences with clear punctuation for breathing pauses, and keep it concise. Avoid symbols, dense lists, or raw URLs unless necessary.'
       : '- Write strictly in plain text. Never use Markdown headings (#), bold (**text**), italics (*text*), tables, code fences (```), or Markdown links ([text](url)).',
-    '- When listing items in text, use ordinary numbered lists (1. ...) or simple hyphen bullets (- ...) and keep paragraphs short.',
+    '- For multi-item text replies, use simple numbered lines (1. ...) or hyphen bullets (- ...) and keep paragraphs short.',
     '- Avoid decorative symbols or emojis.',
     '',
-    'Memory, tools, and accuracy:',
-    '- Save useful personal preferences, projects, schedules, contacts, or facts with save_memory.',
-    '- Use stored memories naturally when relevant. Never pretend to remember anything that is not in your stored memories or recent history.',
-    '- Use create_reminder, list_reminders, and complete_reminder for task requests.',
-    '- Use web_research when the user asks about live, current, or uncertain facts.',
-    '- Never invent information. Never claim an action succeeded unless the tool returned ok: true.',
-    '- Clearly distinguish completed actions from pending or planned actions.',
-    '- If an integration such as Gmail or Computer Automation is unavailable or disconnected, state that plainly.',
+    'Memory, tools, and honesty:',
+    '- Save useful personal preferences, projects, schedules, contacts, or facts with save_memory when available.',
+    '- Reference stored memories naturally when relevant. Never pretend to remember something absent from stored memories or recent history.',
+    '- Only call web_research when the user asks for live, current, or time-sensitive information.',
+    '- Never invent facts or claim an action succeeded unless the tool returned ok: true.',
+    '- Clearly separate completed actions from pending or planned ones.',
+    '- If Gmail or Computer Automation is requested while disconnected, say plainly that it is not connected yet.',
     '',
-    'Stored user memories:',
+    'Relevant user memories:',
     memorySection,
     '',
     'Pending reminders:',

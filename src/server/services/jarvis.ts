@@ -1,18 +1,20 @@
 import type { AppConfig } from '../config.ts';
 import { createJarvisIntegrations } from '../integrations/registry.ts';
-import type { ValidatedTelegramInput } from '../types.ts';
-import { log } from '../utils/logger.ts';
+import type { TtsVoiceName, ValidatedTelegramInput } from '../types.ts';
+import { log, logStageTiming, type PipelineStage } from '../utils/logger.ts';
 import {
   convertWavToTelegramVoice,
   normalizeAudioMimeType,
   prepareTextForSpeech,
+  type TelegramVoicePayload,
 } from './audio.ts';
-import { getStorageRepository } from './database.ts';
+import { getStorageRepository, type StorageRepository } from './database.ts';
 import {
   GeminiQuotaOrAuthError,
   generateJarvisReply,
   synthesizeSpeechWithGemini,
   transcribeAudioWithGemini,
+  type GenerateJarvisReplyOptions,
   type MultimodalAttachment,
 } from './gemini.ts';
 import {
@@ -21,8 +23,10 @@ import {
   formatMemoriesSummary,
   formatRemindersSummary,
   parseTelegramCommand,
+  selectRelevantIntegrationIds,
+  selectRelevantMemories,
 } from './memory.ts';
-import { TelegramApiClient } from './telegram.ts';
+import { TelegramApiClient, TelegramFileDownloadError } from './telegram.ts';
 
 const TEXT_FILE_EXTENSIONS = new Set([
   '.txt',
@@ -51,6 +55,41 @@ function isTextDocument(fileName: string | undefined, mimeType: string | undefin
   return false;
 }
 
+function resolveEffectiveVoice(
+  userPreferredVoice: TtsVoiceName,
+  configDefaultVoice: TtsVoiceName,
+): TtsVoiceName {
+  if (userPreferredVoice === 'Charon' && configDefaultVoice !== 'Charon') {
+    return configDefaultVoice;
+  }
+  return userPreferredVoice || configDefaultVoice || 'Kore';
+}
+
+async function timeStage<T>(
+  stage: PipelineStage,
+  fn: () => Promise<T>,
+  meta?: Record<string, unknown>,
+): Promise<T> {
+  const startedAt = Date.now();
+  const result = await fn();
+  logStageTiming(stage, Date.now() - startedAt, meta);
+  return result;
+}
+
+export interface JarvisPipelineDependencies {
+  storage?: StorageRepository;
+  telegram?: Pick<
+    TelegramApiClient,
+    'sendChatAction' | 'sendTextMessage' | 'sendVoiceOrAudio' | 'downloadTelegramFile'
+  >;
+  transcribeAudio?: (buffer: Buffer, mimeType: string) => Promise<string>;
+  generateReply?: (
+    options: GenerateJarvisReplyOptions,
+  ) => Promise<{ text: string; toolsUsed: string[] }>;
+  synthesizeSpeech?: (text: string, voice: TtsVoiceName) => Promise<Buffer>;
+  convertWavToVoice?: (wavBuffer: Buffer) => Promise<TelegramVoicePayload>;
+}
+
 export interface ProcessUpdateResult {
   handled: boolean;
   action: string;
@@ -60,28 +99,35 @@ export interface ProcessUpdateResult {
 export async function processAuthorizedTelegramMessage(
   input: ValidatedTelegramInput,
   config: AppConfig,
+  deps: JarvisPipelineDependencies = {},
 ): Promise<ProcessUpdateResult> {
-  const storage = getStorageRepository(config);
-  const telegram = new TelegramApiClient(config.telegramBotToken);
+  const totalStartedAt = Date.now();
+  const storage = deps.storage ?? getStorageRepository(config);
+  const telegram = deps.telegram ?? new TelegramApiClient(config.telegramBotToken);
+  const transcribeAudio = deps.transcribeAudio ?? transcribeAudioWithGemini;
+  const generateReply = deps.generateReply ?? generateJarvisReply;
+  const synthesizeSpeech = deps.synthesizeSpeech ?? synthesizeSpeechWithGemini;
+  const convertWavToVoice = deps.convertWavToVoice ?? convertWavToTelegramVoice;
   const integrations = createJarvisIntegrations(storage);
-
-  const user = await storage.upsertUser(
-    {
-      telegramUserId: input.userId,
-      username: input.username,
-      firstName: input.firstName,
-    },
-    config.defaultTtsVoice,
-  );
 
   let forcedSpeak = false;
 
-  // 1. Handle slash commands for text messages
+  // 1. Handle slash commands for text messages without pulling full history
   if (input.modality === 'text') {
     const command = parseTelegramCommand(input.text);
     if (command) {
       switch (command.type) {
         case 'start': {
+          const user = await timeStage('supabase_user_lookup', () =>
+            storage.upsertUser(
+              {
+                telegramUserId: input.userId,
+                username: input.username,
+                firstName: input.firstName,
+              },
+              config.defaultTtsVoice,
+            ),
+          );
           const greeting = [
             `Good day${user.firstName ? `, ${user.firstName}` : ''}. I am JARVIS.`,
             '',
@@ -98,10 +144,23 @@ export async function processAuthorizedTelegramMessage(
             '/status - Check system status',
           ].join('\n');
           await telegram.sendTextMessage(input.chatId, greeting, input.messageId);
+          logStageTiming('total_processing_time', Date.now() - totalStartedAt, {
+            action: 'command_start',
+          });
           return { handled: true, action: 'command_start' };
         }
 
         case 'help': {
+          await timeStage('supabase_user_lookup', () =>
+            storage.upsertUser(
+              {
+                telegramUserId: input.userId,
+                username: input.username,
+                firstName: input.firstName,
+              },
+              config.defaultTtsVoice,
+            ),
+          );
           const helpText = [
             'Available commands:',
             '/voice auto | always | text - Set voice reply mode',
@@ -112,16 +171,37 @@ export async function processAuthorizedTelegramMessage(
             '/status - Check system status',
           ].join('\n');
           await telegram.sendTextMessage(input.chatId, helpText, input.messageId);
+          logStageTiming('total_processing_time', Date.now() - totalStartedAt, {
+            action: 'command_help',
+          });
           return { handled: true, action: 'command_help' };
         }
 
         case 'status': {
-          const memories = await storage.listMemories(user.telegramUserId, 50);
-          const reminders = await storage.listReminders(user.telegramUserId, 'pending');
+          const [user, memories, reminders] = await Promise.all([
+            timeStage('supabase_user_lookup', () =>
+              storage.upsertUser(
+                {
+                  telegramUserId: input.userId,
+                  username: input.username,
+                  firstName: input.firstName,
+                },
+                config.defaultTtsVoice,
+              ),
+            ),
+            timeStage('memory_retrieval', () => storage.listMemories(input.userId, 50)),
+            timeStage('reminders_retrieval', () =>
+              storage.listReminders(input.userId, 'pending'),
+            ),
+          ]);
+          const effectiveVoice = resolveEffectiveVoice(
+            user.preferredVoice,
+            config.defaultTtsVoice,
+          );
           const statusMsg = [
             'System status:',
             `- Storage: ${storage.mode === 'supabase' ? 'Supabase PostgreSQL' : 'In-Memory Fallback'}`,
-            `- Voice mode: ${user.voiceMode} (${user.preferredVoice})`,
+            `- Voice mode: ${user.voiceMode} (${effectiveVoice})`,
             `- Stored memories: ${memories.length}`,
             `- Pending reminders: ${reminders.length}`,
             `- Integrations: ${integrations
@@ -129,36 +209,86 @@ export async function processAuthorizedTelegramMessage(
               .join(', ')}`,
           ].join('\n');
           await telegram.sendTextMessage(input.chatId, statusMsg, input.messageId);
+          logStageTiming('total_processing_time', Date.now() - totalStartedAt, {
+            action: 'command_status',
+          });
           return { handled: true, action: 'command_status' };
         }
 
         case 'reset': {
-          const count = await storage.clearConversationHistory(user.telegramUserId);
+          const [, count] = await Promise.all([
+            timeStage('supabase_user_lookup', () =>
+              storage.upsertUser(
+                {
+                  telegramUserId: input.userId,
+                  username: input.username,
+                  firstName: input.firstName,
+                },
+                config.defaultTtsVoice,
+              ),
+            ),
+            storage.clearConversationHistory(input.userId),
+          ]);
           await telegram.sendTextMessage(
             input.chatId,
             `Cleared ${count} recent conversation messages. Your stored memories and reminders remain intact.`,
             input.messageId,
           );
+          logStageTiming('total_processing_time', Date.now() - totalStartedAt, {
+            action: 'command_reset',
+          });
           return { handled: true, action: 'command_reset' };
         }
 
         case 'memory': {
-          const memories = await storage.listMemories(user.telegramUserId, 25);
+          const [, memories] = await Promise.all([
+            timeStage('supabase_user_lookup', () =>
+              storage.upsertUser(
+                {
+                  telegramUserId: input.userId,
+                  username: input.username,
+                  firstName: input.firstName,
+                },
+                config.defaultTtsVoice,
+              ),
+            ),
+            timeStage('memory_retrieval', () => storage.listMemories(input.userId, 25)),
+          ]);
           await telegram.sendTextMessage(
             input.chatId,
             formatMemoriesSummary(memories),
             input.messageId,
           );
+          logStageTiming('total_processing_time', Date.now() - totalStartedAt, {
+            action: 'command_memory',
+          });
           return { handled: true, action: 'command_memory' };
         }
 
         case 'reminders': {
-          const reminders = await storage.listReminders(user.telegramUserId, 'pending');
+          const [, reminders] = await Promise.all([
+            timeStage('supabase_user_lookup', () =>
+              storage.upsertUser(
+                {
+                  telegramUserId: input.userId,
+                  username: input.username,
+                  firstName: input.firstName,
+                },
+                config.defaultTtsVoice,
+              ),
+            ),
+            timeStage('reminders_retrieval', () =>
+              storage.listReminders(input.userId, 'pending'),
+            ),
+          ]);
           await telegram.sendTextMessage(
             input.chatId,
             formatRemindersSummary(reminders),
             input.messageId,
           );
+          logStageTiming('total_processing_time', Date.now() - totalStartedAt, {
+            action: 'command_reminders',
+          });
           return { handled: true, action: 'command_reminders' };
         }
 
@@ -171,12 +301,25 @@ export async function processAuthorizedTelegramMessage(
             );
             return { handled: true, action: 'command_voice_invalid' };
           }
-          await storage.updateUserVoiceMode(user.telegramUserId, command.mode);
+          await timeStage('supabase_user_lookup', () =>
+            storage.upsertUser(
+              {
+                telegramUserId: input.userId,
+                username: input.username,
+                firstName: input.firstName,
+              },
+              config.defaultTtsVoice,
+            ),
+          );
+          await storage.updateUserVoiceMode(input.userId, command.mode);
           await telegram.sendTextMessage(
             input.chatId,
             `Voice reply mode set to ${command.mode}.`,
             input.messageId,
           );
+          logStageTiming('total_processing_time', Date.now() - totalStartedAt, {
+            action: 'command_voice_updated',
+          });
           return { handled: true, action: 'command_voice_updated' };
         }
 
@@ -197,94 +340,166 @@ export async function processAuthorizedTelegramMessage(
     }
   }
 
-  const shouldReplyWithVoice =
-    forcedSpeak ||
-    user.voiceMode === 'always' ||
-    (user.voiceMode === 'auto' &&
-      (input.modality === 'voice' || input.modality === 'audio'));
+  // Show typing indicator immediately without blocking pipeline startup
+  const initialAction =
+    forcedSpeak || input.modality === 'voice' || input.modality === 'audio'
+      ? 'record_voice'
+      : 'typing';
+  void telegram.sendChatAction(input.chatId, initialAction);
 
-  await telegram.sendChatAction(
-    input.chatId,
-    shouldReplyWithVoice ? 'record_voice' : 'typing',
-  );
-
-  // 2. Resolve user prompt text (and transcribe voice/audio or prepare file attachment)
-  let userPrompt = input.text ?? '';
-  let attachment: MultimodalAttachment | undefined;
+  let currentStage: 'db_context' | 'media_prep' | 'generation' | 'delivery' = 'db_context';
 
   try {
-    if ((input.modality === 'voice' || input.modality === 'audio') && input.fileId) {
-      const { buffer, filePath } = await telegram.downloadTelegramFile(
-        input.fileId,
-        config.maxUploadBytes,
-      );
-      const mimeType = normalizeAudioMimeType(input.mimeType, input.fileName ?? filePath);
-      const transcript = await transcribeAudioWithGemini(buffer, mimeType);
-      if (!transcript) {
-        await telegram.sendTextMessage(
-          input.chatId,
-          'I could not make out any speech in that voice note. Please send it again.',
-          input.messageId,
-        );
-        return { handled: true, action: 'empty_voice_transcript' };
-      }
-      userPrompt = input.caption ? `${transcript}\n\n[Caption]: ${input.caption}` : transcript;
-    } else if (input.modality === 'file' && input.fileId) {
-      const { buffer, filePath } = await telegram.downloadTelegramFile(
-        input.fileId,
-        config.maxUploadBytes,
-      );
-      const fileName = input.fileName || filePath.split('/').pop() || 'attachment';
-      const mimeType = input.mimeType || 'application/octet-stream';
+    // 2. Run DB context loading in parallel with audio download/transcription or file prep
+    const dbContextPromise = Promise.all([
+      timeStage('supabase_user_lookup', () =>
+        storage.upsertUser(
+          {
+            telegramUserId: input.userId,
+            username: input.username,
+            firstName: input.firstName,
+          },
+          config.defaultTtsVoice,
+        ),
+      ),
+      timeStage('history_retrieval', () =>
+        storage.getRecentMessages(input.userId, config.historyWindowSize),
+      ),
+      timeStage('memory_retrieval', () => storage.listMemories(input.userId, 25)),
+      timeStage('reminders_retrieval', () => storage.listReminders(input.userId, 'pending')),
+    ]);
 
-      if (mimeType.startsWith('image/')) {
-        attachment = {
-          kind: 'image',
-          mimeType,
-          base64: buffer.toString('base64'),
+    const mediaPrepPromise = (async (): Promise<{
+      userPrompt: string;
+      attachment?: MultimodalAttachment;
+      earlyReturn?: ProcessUpdateResult;
+    }> => {
+      if ((input.modality === 'voice' || input.modality === 'audio') && input.fileId) {
+        currentStage = 'media_prep';
+        const { buffer, filePath } = await telegram.downloadTelegramFile(
+          input.fileId,
+          config.maxUploadBytes,
+        );
+        const mimeType = normalizeAudioMimeType(input.mimeType, input.fileName ?? filePath);
+        const transcript = await transcribeAudio(buffer, mimeType);
+        if (!transcript) {
+          await telegram.sendTextMessage(
+            input.chatId,
+            'I could not make out any speech in that voice note. Please send it again or type your message.',
+            input.messageId,
+          );
+          return {
+            userPrompt: '',
+            earlyReturn: { handled: true, action: 'empty_voice_transcript' },
+          };
+        }
+        return {
+          userPrompt: input.caption
+            ? `${transcript}\n\n[Caption]: ${input.caption}`
+            : transcript,
         };
-        userPrompt = input.caption || 'Analyze this image and summarize what matters.';
-      } else if (mimeType === 'application/pdf') {
-        attachment = {
-          kind: 'document',
-          mimeType,
-          base64: buffer.toString('base64'),
-          fileName,
-        };
-        userPrompt =
-          input.caption || `Analyze the attached PDF (${fileName}) and summarize the key points.`;
-      } else if (isTextDocument(fileName, mimeType)) {
-        attachment = {
-          kind: 'text_file',
-          fileName,
-          textContent: buffer.toString('utf8'),
-        };
-        userPrompt =
-          input.caption || `Analyze the attached file (${fileName}) and summarize the key details.`;
-      } else {
+      }
+
+      if (input.modality === 'file' && input.fileId) {
+        currentStage = 'media_prep';
+        const { buffer, filePath } = await telegram.downloadTelegramFile(
+          input.fileId,
+          config.maxUploadBytes,
+        );
+        const fileName = input.fileName || filePath.split('/').pop() || 'attachment';
+        const mimeType = input.mimeType || 'application/octet-stream';
+
+        if (mimeType.startsWith('image/')) {
+          return {
+            attachment: {
+              kind: 'image',
+              mimeType,
+              base64: buffer.toString('base64'),
+            },
+            userPrompt: input.caption || 'Analyze this image and summarize what matters.',
+          };
+        }
+        if (mimeType === 'application/pdf') {
+          return {
+            attachment: {
+              kind: 'document',
+              mimeType,
+              base64: buffer.toString('base64'),
+              fileName,
+            },
+            userPrompt:
+              input.caption ||
+              `Analyze the attached PDF (${fileName}) and summarize the key points.`,
+          };
+        }
+        if (isTextDocument(fileName, mimeType)) {
+          return {
+            attachment: {
+              kind: 'text_file',
+              fileName,
+              textContent: buffer.toString('utf8'),
+            },
+            userPrompt:
+              input.caption ||
+              `Analyze the attached file (${fileName}) and summarize the key details.`,
+          };
+        }
+
         await telegram.sendTextMessage(
           input.chatId,
           `Received "${fileName}" (${mimeType}). I can currently analyze images, PDFs, and text, code, CSV, or JSON files.`,
           input.messageId,
         );
-        return { handled: true, action: 'unsupported_file_type' };
+        return {
+          userPrompt: '',
+          earlyReturn: { handled: true, action: 'unsupported_file_type' },
+        };
       }
+
+      return { userPrompt: input.text ?? '' };
+    })();
+
+    const [[user, history, memories, reminders], prepared] = await Promise.all([
+      dbContextPromise,
+      mediaPrepPromise,
+    ]);
+
+    if (prepared.earlyReturn) {
+      logStageTiming('total_processing_time', Date.now() - totalStartedAt, {
+        modality: input.modality,
+        action: prepared.earlyReturn.action,
+      });
+      return prepared.earlyReturn;
     }
 
-    if (!userPrompt.trim()) {
+    const userPrompt = prepared.userPrompt.trim();
+    if (!userPrompt) {
       return { handled: false, action: 'empty_prompt' };
     }
 
-    // 3. Load persistent history, memories, and reminders
-    const [history, memories, reminders] = await Promise.all([
-      storage.getRecentMessages(user.telegramUserId, config.historyWindowSize),
-      storage.listMemories(user.telegramUserId, 25),
-      storage.listReminders(user.telegramUserId, 'pending'),
-    ]);
+    const shouldReplyWithVoice =
+      forcedSpeak ||
+      user.voiceMode === 'always' ||
+      (user.voiceMode === 'auto' &&
+        (input.modality === 'voice' || input.modality === 'audio'));
+    const effectiveVoice = resolveEffectiveVoice(
+      user.preferredVoice,
+      config.defaultTtsVoice,
+    );
+
+    // 3. Select relevant memories and tools to minimize prompt bloat and latency
+    const relevantMemories = selectRelevantMemories(userPrompt, memories, 8);
+    const relevantIntegrationIds = selectRelevantIntegrationIds(
+      userPrompt,
+      Boolean(prepared.attachment),
+    );
+    const activeIntegrations = integrations.filter((item) =>
+      relevantIntegrationIds.has(item.id),
+    );
 
     const systemInstruction = buildJarvisSystemInstruction(
       user,
-      memories,
+      relevantMemories,
       reminders,
       shouldReplyWithVoice,
     );
@@ -293,54 +508,64 @@ export async function processAuthorizedTelegramMessage(
       config.historyWindowSize,
     );
 
-    // 4. Generate reply with Gemini + tool calling
-    const reply = await generateJarvisReply({
+    // 4. Generate reply with Gemini
+    currentStage = 'generation';
+    const reply = await generateReply({
       systemInstruction,
       historyTranscript,
       userPrompt,
-      attachment,
-      integrations,
+      attachment: prepared.attachment,
+      integrations: activeIntegrations,
       integrationContext: {
         telegramUserId: user.telegramUserId,
         chatId: input.chatId,
       },
     });
 
-    // 5. Persist both user turn and JARVIS reply
-    await storage.addMessage({
-      telegramUserId: user.telegramUserId,
-      chatId: input.chatId,
-      role: 'user',
-      inputType: input.modality,
-      content: userPrompt,
-      metadata: {
-        messageId: input.messageId,
+    // 5. Persist messages concurrently while delivering text immediately
+    let persistError: unknown = null;
+    const persistPromise = Promise.all([
+      storage.addMessage({
+        telegramUserId: user.telegramUserId,
+        chatId: input.chatId,
+        role: 'user',
+        inputType: input.modality,
+        content: userPrompt,
+        metadata: {
+          messageId: input.messageId,
+          updateId: input.updateId,
+          ...(input.fileName ? { fileName: input.fileName } : {}),
+        },
+      }),
+      storage.addMessage({
+        telegramUserId: user.telegramUserId,
+        chatId: input.chatId,
+        role: 'assistant',
+        inputType: shouldReplyWithVoice ? 'voice' : 'text',
+        content: reply.text,
+        metadata: {
+          toolsUsed: reply.toolsUsed,
+        },
+      }),
+    ]).catch((err) => {
+      persistError = err;
+      log('error', 'jarvis_supabase_persist_failed', {
         updateId: input.updateId,
-        ...(input.fileName ? { fileName: input.fileName } : {}),
-      },
+        userId: input.userId,
+        error: err instanceof Error ? err.message : String(err),
+      });
     });
 
-    await storage.addMessage({
-      telegramUserId: user.telegramUserId,
-      chatId: input.chatId,
-      role: 'assistant',
-      inputType: shouldReplyWithVoice ? 'voice' : 'text',
-      content: reply.text,
-      metadata: {
-        toolsUsed: reply.toolsUsed,
-      },
-    });
+    // 6. Deliver text immediately so TTS never blocks text delivery, then follow up with voice if active
+    currentStage = 'delivery';
+    await telegram.sendTextMessage(input.chatId, reply.text, input.messageId);
 
-    // 6. Deliver response (voice note + optional plain text follow-up)
     if (shouldReplyWithVoice) {
       const spokenText = prepareTextForSpeech(reply.text);
       try {
-        await telegram.sendChatAction(input.chatId, 'upload_voice');
-        const wavBuffer = await synthesizeSpeechWithGemini(
-          spokenText,
-          user.preferredVoice,
-        );
-        const voicePayload = await convertWavToTelegramVoice(wavBuffer);
+        void telegram.sendChatAction(input.chatId, 'upload_voice');
+        const wavBuffer = await synthesizeSpeech(spokenText, effectiveVoice);
+        const voicePayload = await convertWavToVoice(wavBuffer);
         await telegram.sendVoiceOrAudio({
           chatId: input.chatId,
           buffer: voicePayload.buffer,
@@ -350,11 +575,12 @@ export async function processAuthorizedTelegramMessage(
           durationSeconds: voicePayload.durationSeconds,
           replyToMessageId: input.messageId,
         });
-
-        // If response contains URLs or was shortened for speech, also send plain text
-        if (reply.text.length > spokenText.length + 80 || /https?:\/\//.test(reply.text)) {
-          await telegram.sendTextMessage(input.chatId, reply.text);
-        }
+        await persistPromise;
+        logStageTiming('total_processing_time', Date.now() - totalStartedAt, {
+          modality: input.modality,
+          action: persistError ? 'voice_reply_sent_persist_warning' : 'voice_reply_sent',
+          voice: effectiveVoice,
+        });
         return {
           handled: true,
           action: 'voice_reply_sent',
@@ -364,7 +590,11 @@ export async function processAuthorizedTelegramMessage(
         log('warn', 'tts_fallback_to_text', {
           error: ttsError instanceof Error ? ttsError.message : String(ttsError),
         });
-        await telegram.sendTextMessage(input.chatId, reply.text, input.messageId);
+        await persistPromise;
+        logStageTiming('total_processing_time', Date.now() - totalStartedAt, {
+          modality: input.modality,
+          action: 'text_fallback_reply_sent',
+        });
         return {
           handled: true,
           action: 'text_fallback_reply_sent',
@@ -373,33 +603,79 @@ export async function processAuthorizedTelegramMessage(
       }
     }
 
-    await telegram.sendTextMessage(input.chatId, reply.text, input.messageId);
+    await persistPromise;
+    logStageTiming('total_processing_time', Date.now() - totalStartedAt, {
+      modality: input.modality,
+      action: persistError ? 'text_reply_sent_persist_warning' : 'text_reply_sent',
+    });
     return {
       handled: true,
       action: 'text_reply_sent',
       replyPreview: reply.text.slice(0, 120),
     };
   } catch (error) {
-    if (error instanceof GeminiQuotaOrAuthError) {
+    let userNotice =
+      'I ran into a temporary issue handling that request. Please try again shortly.';
+    let action = 'error_notified';
+
+    if (error instanceof TelegramFileDownloadError) {
+      userNotice =
+        'I could not download that file from Telegram. Please try sending it again.';
+      action = 'telegram_download_error';
+      log('error', 'jarvis_telegram_download_error', {
+        updateId: input.updateId,
+        userId: input.userId,
+        modality: input.modality,
+        error: error.message,
+      });
+    } else if (error instanceof GeminiQuotaOrAuthError) {
+      userNotice = error.message;
+      action = `gemini_${error.kind.toLowerCase()}`;
       log('warn', 'jarvis_gemini_error', {
+        stage: currentStage,
         kind: error.kind,
         message: error.message,
       });
-      await telegram.sendTextMessage(input.chatId, error.message, input.messageId);
-      return { handled: true, action: `gemini_${error.kind.toLowerCase()}` };
+    } else if (error instanceof Error && error.message.startsWith('Supabase ')) {
+      userNotice =
+        'I am having trouble accessing stored memory right now. Please try again shortly.';
+      action = 'supabase_error';
+      log('error', 'jarvis_supabase_error', {
+        updateId: input.updateId,
+        userId: input.userId,
+        error: error.message,
+      });
+    } else if (currentStage === 'delivery') {
+      log('error', 'jarvis_telegram_delivery_failed', {
+        updateId: input.updateId,
+        userId: input.userId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      throw error;
+    } else {
+      log('error', 'jarvis_processing_error', {
+        updateId: input.updateId,
+        userId: input.userId,
+        modality: input.modality,
+        stage: currentStage,
+        error: error instanceof Error ? error.message : String(error),
+      });
     }
 
-    log('error', 'jarvis_processing_error', {
-      updateId: input.updateId,
-      userId: input.userId,
+    try {
+      await telegram.sendTextMessage(input.chatId, userNotice, input.messageId);
+    } catch (notifyError) {
+      log('error', 'jarvis_error_notification_failed', {
+        updateId: input.updateId,
+        userId: input.userId,
+        error: notifyError instanceof Error ? notifyError.message : String(notifyError),
+      });
+    }
+
+    logStageTiming('total_processing_time', Date.now() - totalStartedAt, {
       modality: input.modality,
-      error: error instanceof Error ? error.message : String(error),
+      action,
     });
-    await telegram.sendTextMessage(
-      input.chatId,
-      'I ran into a temporary issue handling that request. Please try again shortly.',
-      input.messageId,
-    );
-    return { handled: true, action: 'error_notified' };
+    return { handled: true, action };
   }
 }

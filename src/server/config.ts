@@ -50,7 +50,7 @@ function resolveVoice(raw: string | undefined): TtsVoiceName {
   if (raw && VALID_VOICES.has(raw)) {
     return raw as TtsVoiceName;
   }
-  return 'Charon';
+  return 'Kore';
 }
 
 export function getConfig(): AppConfig {
@@ -69,6 +69,6 @@ export function getConfig(): AppConfig {
     rateLimitWindowMs: parsePositiveInt(process.env.RATE_LIMIT_WINDOW_MS, 60_000),
     setupAdminToken: (process.env.SETUP_ADMIN_TOKEN ?? '').trim(),
     maxUploadBytes: 15 * 1024 * 1024, // 15 MB free-tier safe cap
-    historyWindowSize: 16,
+    historyWindowSize: 12,
   };
 }
