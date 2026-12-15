@@ -54,7 +54,7 @@ function resolveVoice(raw: string | undefined): TtsVoiceName {
   return 'Kore';
 }
 
-export const DEFAULT_GEMINI_CHAT_MODEL = 'gemini-3.8-flash';
+export const DEFAULT_GEMINI_CHAT_MODEL = 'gemini-3.5-flash-lite';
 
 export function resolveGeminiChatModel(raw: string | undefined): string {
   const trimmed = (raw ?? '').trim();

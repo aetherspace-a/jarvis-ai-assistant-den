@@ -2,6 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   classifyGeminiError,
+  GEMINI_GENERATION_TIMEOUT_MS,
+  GEMINI_MULTIMODAL_TIMEOUT_MS,
+  getGeminiClientDiagnostics,
   resolveGenerationConfigForModel,
   runGeminiCall,
   withTimeout,
@@ -22,14 +25,22 @@ test('withTimeout resolves fast operations and rejects stalled operations cleanl
   );
 });
 
-test('resolveGenerationConfigForModel avoids unsupported params for gemini-3.8-flash', () => {
+test('resolveGenerationConfigForModel uses minimal thinking for gemini-3.5-flash-lite and avoids unsupported params', () => {
+  const liteConfig = resolveGenerationConfigForModel('gemini-3.5-flash-lite');
+  assert.deepEqual(liteConfig, { thinking_level: 'minimal' });
+  assert.equal('temperature' in liteConfig, false);
+  assert.equal('max_output_tokens' in liteConfig, false);
+
   const flashConfig = resolveGenerationConfigForModel('gemini-3.8-flash');
   assert.deepEqual(flashConfig, { thinking_level: 'low' });
   assert.equal('temperature' in flashConfig, false);
   assert.equal('max_output_tokens' in flashConfig, false);
 
-  const liteConfig = resolveGenerationConfigForModel('gemini-3.5-flash-lite');
-  assert.deepEqual(liteConfig, { thinking_level: 'minimal' });
+  assert.equal(GEMINI_GENERATION_TIMEOUT_MS, 25_000);
+  assert.equal(GEMINI_MULTIMODAL_TIMEOUT_MS, 35_000);
+  const clientDiag = getGeminiClientDiagnostics();
+  assert.equal(clientDiag.interactionsMaxRetriesConfigured, 0);
+  assert.equal(clientDiag.sdkRetryAttemptsConfigured, 1);
 });
 
 test('classifyGeminiError distinguishes transcription timeout, unsupported audio, quota, and auth', () => {

@@ -13,7 +13,7 @@ function makeTestConfig(): AppConfig {
     port: 0,
     appUrl: 'https://example.vercel.app',
     geminiApiKey: 'test-gemini-key',
-    geminiChatModel: 'gemini-3.8-flash',
+    geminiChatModel: 'gemini-3.5-flash-lite',
     telegramBotToken: '123456:test-telegram-token',
     telegramWebhookSecret: 'secret',
     allowedTelegramUserIds: [42],
@@ -114,7 +114,7 @@ test('normal text chat retrieves memories and sends single plain-text reply', as
   });
 
   assert.equal(result.action, 'text_reply_sent');
-  assert.equal(receivedModel, 'gemini-3.8-flash');
+  assert.equal(receivedModel, 'gemini-3.5-flash-lite');
   assert.ok(receivedSystemInstruction.includes('Prefers black coffee.'));
   assert.equal(receivedToolsCount, 2);
   assert.equal(fakeTg.sentTexts.length, 1);
@@ -144,14 +144,14 @@ test('normal text chat retrieves memories and sends single plain-text reply', as
       },
     },
   );
-  assert.equal(smalltalkModel, 'gemini-3.8-flash');
+  assert.equal(smalltalkModel, 'gemini-3.5-flash-lite');
   assert.equal(smalltalkToolsCount, 0);
 
   const savedHistory = await storage.getRecentMessages(42, 10);
   assert.equal(savedHistory.length, 4);
 });
 
-test('voice message delivers text first and uses gemini-3.8-flash + Kore voice without duplicate text answers', async () => {
+test('voice message delivers text first and uses gemini-3.5-flash-lite + Kore voice without duplicate text answers', async () => {
   const storage = createInMemoryStorageForTests();
   const fakeTg = makeFakeTelegram();
   const events: string[] = [];
@@ -205,7 +205,7 @@ test('voice message delivers text first and uses gemini-3.8-flash + Kore voice w
   });
 
   assert.equal(result.action, 'voice_reply_sent');
-  assert.equal(voiceReplyModel, 'gemini-3.8-flash');
+  assert.equal(voiceReplyModel, 'gemini-3.5-flash-lite');
   assert.equal(ttsVoiceUsed, 'Kore');
   assert.equal(fakeTg.sentTexts.length, 1);
   assert.equal(fakeTg.sentVoices.length, 1);

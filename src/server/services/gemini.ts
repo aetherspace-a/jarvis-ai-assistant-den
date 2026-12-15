@@ -32,23 +32,137 @@ function ensureClients(): { ai: GoogleGenAI; audioAi: GoogleGenAI } {
   if (!sharedAi || !sharedAudioAi || cachedKey !== apiKey) {
     sharedAi = new GoogleGenAI({
       apiKey,
+      vertexai: false,
       httpOptions: {
         timeout: GEMINI_MULTIMODAL_TIMEOUT_MS,
         headers: { 'User-Agent': 'aistudio-build' },
+        retryOptions: { attempts: 1 },
       },
     });
     // Transcription (gemini-3.5-transcribe) and TTS (gemini-3.8-flash-lite-tts) require v1beta
     sharedAudioAi = new GoogleGenAI({
       apiKey,
+      vertexai: false,
       apiVersion: 'v1beta',
       httpOptions: {
         timeout: TRANSCRIPTION_TIMEOUT_MS,
         headers: { 'User-Agent': 'aistudio-build' },
+        retryOptions: { attempts: 1 },
       },
     });
     cachedKey = apiKey;
   }
   return { ai: sharedAi, audioAi: sharedAudioAi };
+}
+
+export interface GeminiClientDiagnostics {
+  endpoint: string;
+  apiVersion: string;
+  audioApiVersion: string;
+  vertexAiEnabled: boolean;
+  apiKeyConfigured: boolean;
+  apiKeySource: 'process.env.GEMINI_API_KEY' | 'missing';
+  conflictingEnvVars: {
+    googleApiKeySet: boolean;
+    googleGenaiUseVertexAiSet: boolean;
+    googleGenaiUseEnterpriseSet: boolean;
+    googleGeminiBaseUrlSet: boolean;
+    googleVertexBaseUrlSet: boolean;
+    proxyEnvSet: boolean;
+  };
+  customFetchConfigured: boolean;
+  sdkRetryAttemptsConfigured: number;
+  interactionsMaxRetriesConfigured: number;
+  defaultHttpTimeoutMs: number;
+}
+
+interface InternalApiClientView {
+  apiClient?: {
+    getBaseUrl?: () => string;
+    getApiVersion?: () => string;
+    isVertexAI?: () => boolean;
+    getCustomBaseUrl?: () => string | undefined;
+    clientOptions?: {
+      httpOptions?: {
+        fetch?: unknown;
+        timeout?: number;
+        retryOptions?: { attempts?: number };
+      };
+    };
+  };
+}
+
+export function getGeminiClientDiagnostics(): GeminiClientDiagnostics {
+  const apiKey = (process.env.GEMINI_API_KEY ?? '').trim();
+  const googleApiKeySet = Boolean((process.env.GOOGLE_API_KEY ?? '').trim());
+  const googleGenaiUseVertexAiSet = Boolean((process.env.GOOGLE_GENAI_USE_VERTEXAI ?? '').trim());
+  const googleGenaiUseEnterpriseSet = Boolean(
+    (process.env.GOOGLE_GENAI_USE_ENTERPRISE ?? '').trim(),
+  );
+  const googleGeminiBaseUrlSet = Boolean((process.env.GOOGLE_GEMINI_BASE_URL ?? '').trim());
+  const googleVertexBaseUrlSet = Boolean((process.env.GOOGLE_VERTEX_BASE_URL ?? '').trim());
+  const proxyEnvSet = Boolean(
+    process.env.HTTPS_PROXY ||
+      process.env.HTTP_PROXY ||
+      process.env.https_proxy ||
+      process.env.http_proxy,
+  );
+
+  if (!apiKey) {
+    return {
+      endpoint: 'https://generativelanguage.googleapis.com/',
+      apiVersion: 'v1beta',
+      audioApiVersion: 'v1beta',
+      vertexAiEnabled: false,
+      apiKeyConfigured: false,
+      apiKeySource: 'missing',
+      conflictingEnvVars: {
+        googleApiKeySet,
+        googleGenaiUseVertexAiSet,
+        googleGenaiUseEnterpriseSet,
+        googleGeminiBaseUrlSet,
+        googleVertexBaseUrlSet,
+        proxyEnvSet,
+      },
+      customFetchConfigured: false,
+      sdkRetryAttemptsConfigured: 1,
+      interactionsMaxRetriesConfigured: 0,
+      defaultHttpTimeoutMs: GEMINI_MULTIMODAL_TIMEOUT_MS,
+    };
+  }
+
+  const { ai, audioAi } = ensureClients();
+  const mainView = ai as unknown as InternalApiClientView;
+  const audioView = audioAi as unknown as InternalApiClientView;
+  const mainClient = mainView.apiClient;
+  const audioClient = audioView.apiClient;
+
+  return {
+    endpoint: mainClient?.getBaseUrl?.() ?? 'https://generativelanguage.googleapis.com/',
+    apiVersion: mainClient?.getApiVersion?.() ?? 'v1beta',
+    audioApiVersion: audioClient?.getApiVersion?.() ?? 'v1beta',
+    vertexAiEnabled: mainClient?.isVertexAI?.() ?? false,
+    apiKeyConfigured: true,
+    apiKeySource: 'process.env.GEMINI_API_KEY',
+    conflictingEnvVars: {
+      googleApiKeySet,
+      googleGenaiUseVertexAiSet,
+      googleGenaiUseEnterpriseSet,
+      googleGeminiBaseUrlSet,
+      googleVertexBaseUrlSet,
+      proxyEnvSet,
+    },
+    customFetchConfigured: Boolean(mainClient?.clientOptions?.httpOptions?.fetch),
+    sdkRetryAttemptsConfigured:
+      mainClient?.clientOptions?.httpOptions?.retryOptions?.attempts ?? 1,
+    interactionsMaxRetriesConfigured: 0,
+    defaultHttpTimeoutMs:
+      mainClient?.clientOptions?.httpOptions?.timeout ?? GEMINI_MULTIMODAL_TIMEOUT_MS,
+  };
+}
+
+export function getProductionGeminiAiClient(): GoogleGenAI {
+  return ensureClients().ai;
 }
 
 export function resolveGenerationConfigForModel(model: string): {
@@ -67,6 +181,216 @@ export type GeminiErrorKind =
   | 'AUDIO_UNSUPPORTED'
   | 'UPSTREAM';
 
+export type GeminiDiagnosticErrorCategory =
+  | 'CLIENT_TIMEOUT'
+  | 'NETWORK_TIMEOUT'
+  | 'HTTP_429_QUOTA'
+  | 'HTTP_403_AUTH'
+  | 'HTTP_400_INVALID_REQUEST'
+  | 'HTTP_5XX_SERVER'
+  | 'UNKNOWN';
+
+export interface GeminiDiagnosticErrorDetails {
+  category: GeminiDiagnosticErrorCategory;
+  httpStatus: number | null;
+  googleErrorCode: string | number | null;
+  sanitizedMessage: string;
+}
+
+export function sanitizeDiagnosticMessage(rawMessage: string): string {
+  return rawMessage
+    .replace(/([?&]key=)[^&\s"']+/gi, '$1[REDACTED]')
+    .replace(/(x-goog-api-key["']?\s*[:=]\s*["']?)[^\s"',}]+/gi, '$1[REDACTED]')
+    .replace(/AIza[0-9A-Za-z\-_]{10,}/g, '[REDACTED_KEY]')
+    .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [REDACTED]')
+    .replace(/sb_(?:secret|publishable)_[A-Za-z0-9\-_]+/g, '[REDACTED_SECRET]')
+    .slice(0, 600);
+}
+
+interface RawGeminiErrorLike {
+  name?: unknown;
+  message?: unknown;
+  status?: unknown;
+  statusCode?: unknown;
+  code?: unknown;
+  body?: unknown;
+  error?: unknown;
+  cause?: unknown;
+}
+
+function extractNestedErrorFields(error: unknown): {
+  httpStatus: number | null;
+  googleErrorCode: string | number | null;
+  rawMessage: string;
+  errorName: string;
+  causeCode: string | null;
+} {
+  const errObj =
+    error && typeof error === 'object' ? (error as RawGeminiErrorLike) : undefined;
+  const errorName =
+    typeof errObj?.name === 'string'
+      ? errObj.name
+      : error instanceof Error
+        ? error.name
+        : 'Error';
+  const rawMessage =
+    error instanceof Error
+      ? error.message
+      : typeof errObj?.message === 'string'
+        ? errObj.message
+        : String(error);
+
+  let httpStatus: number | null = null;
+  if (typeof errObj?.status === 'number' && Number.isFinite(errObj.status)) {
+    httpStatus = errObj.status;
+  } else if (typeof errObj?.statusCode === 'number' && Number.isFinite(errObj.statusCode)) {
+    httpStatus = errObj.statusCode;
+  }
+
+  let googleErrorCode: string | number | null = null;
+  const inspectPayload = (payload: unknown): void => {
+    if (!payload || typeof payload !== 'object') {
+      return;
+    }
+    const obj = payload as Record<string, unknown>;
+    const inner =
+      obj.error && typeof obj.error === 'object'
+        ? (obj.error as Record<string, unknown>)
+        : obj;
+    if (httpStatus === null && typeof inner.code === 'number' && inner.code >= 400) {
+      httpStatus = inner.code;
+    }
+    if (typeof inner.status === 'string' && inner.status.trim()) {
+      googleErrorCode = inner.status.trim();
+    } else if (
+      googleErrorCode === null &&
+      (typeof inner.code === 'string' || typeof inner.code === 'number')
+    ) {
+      googleErrorCode = inner.code;
+    }
+  };
+
+  inspectPayload(errObj?.error);
+  if (typeof errObj?.body === 'string' && errObj.body.trim().startsWith('{')) {
+    try {
+      inspectPayload(JSON.parse(errObj.body));
+    } catch {
+      // Ignore malformed JSON body
+    }
+  }
+  if (httpStatus === null) {
+    const statusMatch = rawMessage.match(/\b(400|401|403|404|408|429|500|502|503|504)\b/);
+    if (statusMatch) {
+      httpStatus = Number(statusMatch[1]);
+    }
+  }
+  if (googleErrorCode === null) {
+    const codeMatch = rawMessage.match(
+      /\b(RESOURCE_EXHAUSTED|PERMISSION_DENIED|API_KEY_INVALID|INVALID_ARGUMENT|UNAUTHENTICATED|UNAVAILABLE|DEADLINE_EXCEEDED|INTERNAL)\b/,
+    );
+    if (codeMatch) {
+      googleErrorCode = codeMatch[1];
+    } else if (typeof errObj?.code === 'string' || typeof errObj?.code === 'number') {
+      googleErrorCode = errObj.code;
+    }
+  }
+
+  let causeCode: string | null = null;
+  if (errObj?.cause && typeof errObj.cause === 'object') {
+    const cause = errObj.cause as Record<string, unknown>;
+    if (typeof cause.code === 'string') {
+      causeCode = cause.code;
+    }
+  }
+
+  return { httpStatus, googleErrorCode, rawMessage, errorName, causeCode };
+}
+
+export function parseGeminiDiagnosticError(error: unknown): GeminiDiagnosticErrorDetails {
+  const { httpStatus, googleErrorCode, rawMessage, errorName, causeCode } =
+    extractNestedErrorFields(error);
+  const sanitizedMessage = sanitizeDiagnosticMessage(rawMessage);
+  const combined = `${errorName} ${causeCode ?? ''} ${googleErrorCode ?? ''} ${rawMessage}`;
+
+  if (
+    /ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|socket hang up|APIConnectionError|ConnectionError|fetch failed/i.test(
+      combined,
+    )
+  ) {
+    return {
+      category: 'NETWORK_TIMEOUT',
+      httpStatus,
+      googleErrorCode: googleErrorCode ?? causeCode,
+      sanitizedMessage,
+    };
+  }
+
+  if (
+    /Client diagnostic timeout|timed out|AbortError|APIUserAbortError|RequestTimeoutError|APIConnectionTimeoutError|ContinuationTimeoutError/i.test(
+      combined,
+    )
+  ) {
+    return {
+      category: 'CLIENT_TIMEOUT',
+      httpStatus,
+      googleErrorCode,
+      sanitizedMessage,
+    };
+  }
+
+  if (httpStatus === 429 || /RESOURCE_EXHAUSTED|RateLimitError|quota/i.test(combined)) {
+    return {
+      category: 'HTTP_429_QUOTA',
+      httpStatus: httpStatus ?? 429,
+      googleErrorCode: googleErrorCode ?? 'RESOURCE_EXHAUSTED',
+      sanitizedMessage,
+    };
+  }
+
+  if (
+    httpStatus === 403 ||
+    httpStatus === 401 ||
+    /PERMISSION_DENIED|API_KEY_INVALID|UNAUTHENTICATED|PermissionDeniedError|AuthenticationError/i.test(
+      combined,
+    )
+  ) {
+    return {
+      category: 'HTTP_403_AUTH',
+      httpStatus: httpStatus ?? 403,
+      googleErrorCode,
+      sanitizedMessage,
+    };
+  }
+
+  if (httpStatus === 400 || /INVALID_ARGUMENT|BadRequestError/i.test(combined)) {
+    return {
+      category: 'HTTP_400_INVALID_REQUEST',
+      httpStatus: httpStatus ?? 400,
+      googleErrorCode: googleErrorCode ?? 'INVALID_ARGUMENT',
+      sanitizedMessage,
+    };
+  }
+
+  if (
+    (httpStatus !== null && httpStatus >= 500 && httpStatus < 600) ||
+    /InternalServerError|UNAVAILABLE|\b(500|502|503|504)\b/i.test(combined)
+  ) {
+    return {
+      category: 'HTTP_5XX_SERVER',
+      httpStatus,
+      googleErrorCode,
+      sanitizedMessage,
+    };
+  }
+
+  return {
+    category: 'UNKNOWN',
+    httpStatus,
+    googleErrorCode,
+    sanitizedMessage,
+  };
+}
+
 export class GeminiQuotaOrAuthError extends Error {
   readonly kind: GeminiErrorKind;
 
@@ -83,8 +407,12 @@ export function classifyGeminiError(
   if (error instanceof GeminiQuotaOrAuthError) {
     return error;
   }
-  const message = error instanceof Error ? error.message : String(error);
-  if (/timed out|timeout|AbortError|ETIMEDOUT/i.test(message)) {
+  const parsed = parseGeminiDiagnosticError(error);
+  if (
+    parsed.category === 'CLIENT_TIMEOUT' ||
+    (parsed.category === 'NETWORK_TIMEOUT' &&
+      /ETIMEDOUT|TIMEOUT/i.test(`${parsed.googleErrorCode ?? ''} ${parsed.sanitizedMessage}`))
+  ) {
     if (context === 'transcription') {
       return new GeminiQuotaOrAuthError(
         'Voice transcription took too long. Please try a shorter voice message or send text instead.',
@@ -102,13 +430,13 @@ export function classifyGeminiError(
       'TIMEOUT',
     );
   }
-  if (/429|RESOURCE_EXHAUSTED|quota/i.test(message)) {
+  if (parsed.category === 'HTTP_429_QUOTA') {
     return new GeminiQuotaOrAuthError(
       'My AI quota limit has been reached. Please wait a moment and try again.',
       'QUOTA',
     );
   }
-  if (/403|401|PERMISSION_DENIED|API_KEY_INVALID/i.test(message)) {
+  if (parsed.category === 'HTTP_403_AUTH') {
     return new GeminiQuotaOrAuthError(
       'Gemini API authentication failed. Please check GEMINI_API_KEY on the server.',
       'AUTH',
@@ -116,7 +444,8 @@ export function classifyGeminiError(
   }
   if (
     context === 'transcription' &&
-    /unsupported|invalid audio|corrupt|mime|decode|400|INVALID_ARGUMENT/i.test(message)
+    (parsed.category === 'HTTP_400_INVALID_REQUEST' ||
+      /unsupported|invalid audio|corrupt|mime|decode/i.test(parsed.sanitizedMessage))
   ) {
     return new GeminiQuotaOrAuthError(
       'I could not process that audio format. Please send a standard Telegram voice note or text message.',
@@ -124,7 +453,7 @@ export function classifyGeminiError(
     );
   }
   return new GeminiQuotaOrAuthError(
-    `Gemini request failed: ${message}`,
+    `Gemini request failed: ${parsed.sanitizedMessage}`,
     'UPSTREAM',
   );
 }
@@ -159,9 +488,14 @@ export interface RunGeminiCallOptions {
   context?: 'general' | 'transcription' | 'tts';
 }
 
+export interface GeminiCallExecutionContext {
+  remainingBudgetMs: number;
+  signal: AbortSignal;
+}
+
 export async function runGeminiCall<T>(
   options: RunGeminiCallOptions,
-  fn: () => Promise<T>,
+  fn: (ctx: GeminiCallExecutionContext) => Promise<T>,
 ): Promise<T> {
   const timeoutMs = options.timeoutMs ?? GEMINI_GENERATION_TIMEOUT_MS;
   const maxRetries = options.maxRetries ?? MAX_TRANSIENT_RETRIES;
@@ -188,9 +522,20 @@ export async function runGeminiCall<T>(
       throw timeoutError;
     }
 
+    const controller = new AbortController();
+    let timer: NodeJS.Timeout | undefined;
     try {
-      return await withTimeout(fn, remainingBudgetMs, options.operation);
+      return await Promise.race([
+        fn({ remainingBudgetMs, signal: controller.signal }),
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            controller.abort(new Error(`${options.operation} timed out after ${timeoutMs}ms`));
+            reject(new Error(`${options.operation} timed out after ${remainingBudgetMs}ms`));
+          }, remainingBudgetMs);
+        }),
+      ]);
     } catch (error) {
+      const parsed = parseGeminiDiagnosticError(error);
       const classified = classifyGeminiError(error, errorContext);
       const durationMs = Date.now() - startedAt;
 
@@ -201,6 +546,9 @@ export async function runGeminiCall<T>(
           timeoutMs,
           durationMs,
           attempt,
+          errorCategory: parsed.category,
+          httpStatus: parsed.httpStatus,
+          googleErrorCode: parsed.googleErrorCode,
         });
         throw classified;
       }
@@ -214,6 +562,9 @@ export async function runGeminiCall<T>(
           operation: options.operation,
           model: options.model,
           kind: classified.kind,
+          errorCategory: parsed.category,
+          httpStatus: parsed.httpStatus,
+          googleErrorCode: parsed.googleErrorCode,
           durationMs,
           message: classified.message,
         });
@@ -225,6 +576,9 @@ export async function runGeminiCall<T>(
         log('error', 'gemini_upstream_error', {
           operation: options.operation,
           model: options.model,
+          errorCategory: parsed.category,
+          httpStatus: parsed.httpStatus,
+          googleErrorCode: parsed.googleErrorCode,
           durationMs,
           attempts: attempt + 1,
           message: classified.message,
@@ -239,9 +593,16 @@ export async function runGeminiCall<T>(
         model: options.model,
         attempt,
         delayMs,
+        errorCategory: parsed.category,
+        httpStatus: parsed.httpStatus,
+        googleErrorCode: parsed.googleErrorCode,
         message: classified.message,
       });
       await new Promise((resolve) => setTimeout(resolve, delayMs));
+    } finally {
+      if (timer) {
+        clearTimeout(timer);
+      }
     }
   }
 }
@@ -270,22 +631,29 @@ export async function transcribeAudioWithGemini(
       maxRetries: 0,
       context: 'transcription',
     },
-    () =>
-      audioAi.interactions.create({
-        model,
-        input: [
-          {
-            type: 'audio',
-            data: base64Audio,
-            mime_type: mimeType,
-          },
-          {
-            type: 'text',
-            text: 'Transcribe this voice message accurately. Return only the spoken words.',
-          },
-        ],
-        store: false,
-      }),
+    ({ remainingBudgetMs, signal }) =>
+      audioAi.interactions.create(
+        {
+          model,
+          input: [
+            {
+              type: 'audio',
+              data: base64Audio,
+              mime_type: mimeType,
+            },
+            {
+              type: 'text',
+              text: 'Transcribe this voice message accurately. Return only the spoken words.',
+            },
+          ],
+          store: false,
+        },
+        {
+          timeout_ms: remainingBudgetMs,
+          maxRetries: 0,
+          signal,
+        },
+      ),
   );
 
   const transcript = (interaction.output_text ?? '').trim();
@@ -313,33 +681,40 @@ export async function synthesizeSpeechWithGemini(
       maxRetries: 0,
       context: 'tts',
     },
-    () =>
-      audioAi.interactions.create({
-        model,
-        input: [
-          {
-            type: 'text',
-            text,
-            annotations: [
+    ({ remainingBudgetMs, signal }) =>
+      audioAi.interactions.create(
+        {
+          model,
+          input: [
+            {
+              type: 'text',
+              text,
+              annotations: [
+                {
+                  type: 'speech_metadata',
+                  style:
+                    'Natural, calm, warm, and conversational personal assistant with clear pacing and brief natural pauses',
+                },
+              ],
+            },
+          ],
+          response_format: { type: 'audio' },
+          generation_config: {
+            speech_config: [
               {
-                type: 'speech_metadata',
-                style:
-                  'Natural, calm, warm, and conversational personal assistant with clear pacing and brief natural pauses',
+                language: 'en-US',
+                voice,
               },
             ],
           },
-        ],
-        response_format: { type: 'audio' },
-        generation_config: {
-          speech_config: [
-            {
-              language: 'en-US',
-              voice,
-            },
-          ],
+          store: false,
         },
-        store: false,
-      }),
+        {
+          timeout_ms: remainingBudgetMs,
+          maxRetries: 0,
+          signal,
+        },
+      ),
   );
 
   const base64Audio = interaction.output_audio?.data;
@@ -371,14 +746,21 @@ export async function runGroundedWebResearch(
       timeoutMs: WEB_RESEARCH_TIMEOUT_MS,
       maxRetries: 0,
     },
-    () =>
-      ai.interactions.create({
-        model,
-        input: `Research this query and provide a concise, factual summary in plain text (no Markdown formatting). Include dates where relevant:\n\n${query}`,
-        tools: [{ type: 'google_search' }],
-        generation_config: resolveGenerationConfigForModel(model),
-        store: false,
-      }),
+    ({ remainingBudgetMs, signal }) =>
+      ai.interactions.create(
+        {
+          model,
+          input: `Research this query and provide a concise, factual summary in plain text (no Markdown formatting). Include dates where relevant:\n\n${query}`,
+          tools: [{ type: 'google_search' }],
+          generation_config: resolveGenerationConfigForModel(model),
+          store: false,
+        },
+        {
+          timeout_ms: remainingBudgetMs,
+          maxRetries: 0,
+          signal,
+        },
+      ),
   );
 
   const sources: Array<{ title?: string; url: string }> = [];
@@ -493,17 +875,24 @@ export async function generateJarvisReply(
       timeoutMs,
       maxRetries: MAX_TRANSIENT_RETRIES,
     },
-    () =>
-      ai.interactions.create({
-        model,
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        input: inputBlocks as any,
-        system_instruction: fullSystemInstruction,
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        ...(tools.length > 0 ? { tools: tools as any } : {}),
-        generation_config: generationConfig,
-        store: false,
-      }),
+    ({ remainingBudgetMs, signal }) =>
+      ai.interactions.create(
+        {
+          model,
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          input: inputBlocks as any,
+          system_instruction: fullSystemInstruction,
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          ...(tools.length > 0 ? { tools: tools as any } : {}),
+          generation_config: generationConfig,
+          store: false,
+        },
+        {
+          timeout_ms: remainingBudgetMs,
+          maxRetries: 0,
+          signal,
+        },
+      ),
   );
 
   const initialSteps: Array<Record<string, unknown>> = currentInteraction.steps ?? [];
@@ -595,17 +984,24 @@ export async function generateJarvisReply(
           timeoutMs,
           maxRetries: 0,
         },
-        () =>
-          ai.interactions.create({
-            model,
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            input: accumulatedTurnHistory as any,
-            system_instruction: fullSystemInstruction,
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            tools: tools as any,
-            generation_config: generationConfig,
-            store: false,
-          }),
+        ({ remainingBudgetMs, signal }) =>
+          ai.interactions.create(
+            {
+              model,
+              // eslint-disable-next-line @typescript-eslint/no-explicit-any
+              input: accumulatedTurnHistory as any,
+              system_instruction: fullSystemInstruction,
+              // eslint-disable-next-line @typescript-eslint/no-explicit-any
+              tools: tools as any,
+              generation_config: generationConfig,
+              store: false,
+            },
+            {
+              timeout_ms: remainingBudgetMs,
+              maxRetries: 0,
+              signal,
+            },
+          ),
       );
 
       accumulatedTurnHistory.push(...(currentInteraction.steps ?? []));

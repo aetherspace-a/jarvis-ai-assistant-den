@@ -70,7 +70,7 @@ Required variables:
 - `APP_URL` (your public HTTPS URL in production)
 
 Optional tuning variables:
-- `GEMINI_CHAT_MODEL=gemini-3.8-flash` (primary conversation and tool-routing model)
+- `GEMINI_CHAT_MODEL=gemini-3.5-flash-lite` (primary conversation and tool-routing model)
 - `JARVIS_TTS_VOICE=Kore` (default spoken voice)
 
 ### 4. Local Development

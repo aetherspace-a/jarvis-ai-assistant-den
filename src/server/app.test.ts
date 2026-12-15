@@ -11,7 +11,7 @@ function makeTestConfig(): AppConfig {
     port: 0,
     appUrl: 'https://example.vercel.app',
     geminiApiKey: 'test-gemini-key',
-    geminiChatModel: 'gemini-3.8-flash',
+    geminiChatModel: 'gemini-3.5-flash-lite',
     telegramBotToken: '123456:test-telegram-token',
     telegramWebhookSecret: 'super-secret-webhook-token',
     allowedTelegramUserIds: [424242],
@@ -204,5 +204,156 @@ test('background failure is caught, logged, and notifies Telegram user', async (
     assert.equal(notices[0].chatId, 424242);
     assert.equal(notices[0].messageId, 12);
     assert.ok(notices[0].text.includes('unexpected error'));
+  });
+});
+
+test('gemini diagnostics endpoint requires configured SETUP_ADMIN_TOKEN and returns report when authorized', async () => {
+  const unconfiguredApp = createServerApp({
+    getConfigOverride: makeTestConfig,
+  });
+
+  await withTestServer(unconfiguredApp, async (baseUrl) => {
+    const res = await fetch(`${baseUrl}/api/diagnostics/gemini`);
+    assert.equal(res.status, 503);
+  });
+
+  const configuredApp = createServerApp({
+    getConfigOverride: () => ({
+      ...makeTestConfig(),
+      setupAdminToken: 'admin-diagnostic-secret',
+    }),
+    runGeminiDiagnostics: async (cfg) => ({
+      timestamp: '2026-12-15T00:00:00.000Z',
+      model: cfg.geminiChatModel,
+      timeoutPerTestMs: 12_000,
+      clientConfig: {
+        endpoint: 'https://generativelanguage.googleapis.com/',
+        apiVersion: 'v1beta',
+        audioApiVersion: 'v1beta',
+        vertexAiEnabled: false,
+        apiKeyConfigured: true,
+        apiKeySource: 'process.env.GEMINI_API_KEY',
+        conflictingEnvVars: {
+          googleApiKeySet: false,
+          googleGenaiUseVertexAiSet: false,
+          googleGenaiUseEnterpriseSet: false,
+          googleGeminiBaseUrlSet: false,
+          googleVertexBaseUrlSet: false,
+          proxyEnvSet: false,
+        },
+        customFetchConfigured: false,
+        sdkRetryAttemptsConfigured: 1,
+        interactionsMaxRetriesConfigured: 0,
+        defaultHttpTimeoutMs: 35_000,
+      },
+      generationSettingsCheck: {
+        chatModel: cfg.geminiChatModel,
+        serializedGenerationConfig: { thinking_level: 'minimal' },
+        unsupportedParamsPresent: false,
+        storeEnabled: false,
+        ordinaryGreetingToolsCount: 0,
+        historyWindowSize: 12,
+        maxMemoriesInjected: 8,
+      },
+      tests: [],
+      summary: {
+        allPassed: true,
+        passedCount: 0,
+        failedCount: 0,
+        slowestTestId: null,
+        slowestDurationMs: 0,
+        failureCategories: [],
+        suspectedBottleneck: 'All four diagnostic probes completed within budget.',
+      },
+    }),
+  });
+
+  await withTestServer(configuredApp, async (baseUrl) => {
+    const missingAuth = await fetch(`${baseUrl}/api/diagnostics/gemini`, { method: 'POST' });
+    assert.equal(missingAuth.status, 401);
+
+    const wrongAuth = await fetch(`${baseUrl}/api/diagnostics/gemini`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer wrong-token' },
+    });
+    assert.equal(wrongAuth.status, 401);
+
+    const okRes = await fetch(`${baseUrl}/api/diagnostics/gemini`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer admin-diagnostic-secret' },
+    });
+    assert.equal(okRes.status, 200);
+    const json = (await okRes.json()) as {
+      ok: boolean;
+      report: { model: string; clientConfig: { vertexAiEnabled: boolean } };
+    };
+    assert.equal(json.ok, true);
+    assert.equal(json.report.model, 'gemini-3.5-flash-lite');
+    assert.equal(json.report.clientConfig.vertexAiEnabled, false);
+  });
+
+  const compareApp = createServerApp({
+    getConfigOverride: () => ({
+      ...makeTestConfig(),
+      setupAdminToken: 'admin-diagnostic-secret',
+    }),
+    runGeminiModelComparison: async (cfg, candidateModel) => ({
+      timestamp: '2026-12-15T00:00:00.000Z',
+      productionModel: cfg.geminiChatModel,
+      productionModelUnchanged: true,
+      baselineModel: 'gemini-3.8-flash',
+      candidateModel: candidateModel ?? 'gemini-3.5-flash-lite',
+      timeoutPerTestMs: 12_000,
+      maxRetriesConfigured: 0,
+      clientConfig: {
+        endpoint: 'https://generativelanguage.googleapis.com/',
+        apiVersion: 'v1beta',
+        audioApiVersion: 'v1beta',
+        vertexAiEnabled: false,
+        apiKeyConfigured: true,
+        apiKeySource: 'process.env.GEMINI_API_KEY',
+        conflictingEnvVars: {
+          googleApiKeySet: false,
+          googleGenaiUseVertexAiSet: false,
+          googleGenaiUseEnterpriseSet: false,
+          googleGeminiBaseUrlSet: false,
+          googleVertexBaseUrlSet: false,
+          proxyEnvSet: false,
+        },
+        customFetchConfigured: false,
+        sdkRetryAttemptsConfigured: 1,
+        interactionsMaxRetriesConfigured: 0,
+        defaultHttpTimeoutMs: 35_000,
+      },
+      models: [],
+      comparison: [],
+      summary: {
+        baselinePassed: 0,
+        candidatePassed: 3,
+        totalProbesPerModel: 3,
+        allCandidatePassed: true,
+        allBaselinePassed: false,
+        candidateFasterOnAllPassedProbes: true,
+        verdict: 'gemini-3.5-flash-lite passed all 3 probes.',
+      },
+    }),
+  });
+
+  await withTestServer(compareApp, async (baseUrl) => {
+    const compareRes = await fetch(
+      `${baseUrl}/api/diagnostics/gemini?compare=true&candidate=gemini-3.5-flash-lite`,
+      {
+        method: 'GET',
+        headers: { Authorization: 'Bearer admin-diagnostic-secret' },
+      },
+    );
+    assert.equal(compareRes.status, 200);
+    const body = (await compareRes.json()) as {
+      ok: boolean;
+      comparison: { candidateModel: string; productionModelUnchanged: boolean };
+    };
+    assert.equal(body.ok, true);
+    assert.equal(body.comparison.candidateModel, 'gemini-3.5-flash-lite');
+    assert.equal(body.comparison.productionModelUnchanged, true);
   });
 });

@@ -6,6 +6,12 @@ import { createJarvisIntegrations } from './integrations/registry.ts';
 import { isFfmpegAvailable } from './services/audio.ts';
 import { getStorageRepository } from './services/database.ts';
 import {
+  runGeminiLatencyDiagnostics,
+  runGeminiModelComparisonDiagnostics,
+  type GeminiDiagnosticReport,
+  type GeminiModelComparisonReport,
+} from './services/geminiDiagnostics.ts';
+import {
   processAuthorizedTelegramMessage,
   type ProcessUpdateResult,
 } from './services/jarvis.ts';
@@ -35,6 +41,11 @@ export interface CreateServerAppOptions {
     text: string,
     config: AppConfig,
   ) => Promise<void>;
+  runGeminiDiagnostics?: (config: AppConfig) => Promise<GeminiDiagnosticReport>;
+  runGeminiModelComparison?: (
+    config: AppConfig,
+    candidateModel?: string,
+  ) => Promise<GeminiModelComparisonReport>;
 }
 
 function isPublicHttpsUrl(rawUrl: string): { ok: true; url: string } | { ok: false; error: string } {
@@ -111,6 +122,16 @@ export function createServerApp(options: CreateServerAppOptions = {}): Express {
       const telegram = new TelegramApiClient(cfg.telegramBotToken);
       await telegram.sendTextMessage(chatId, text, messageId);
     });
+  const executeGeminiDiagnostics =
+    options.runGeminiDiagnostics ??
+    ((cfg: AppConfig) => runGeminiLatencyDiagnostics({ config: cfg }));
+  const executeGeminiModelComparison =
+    options.runGeminiModelComparison ??
+    ((cfg: AppConfig, candidateModel?: string) =>
+      runGeminiModelComparisonDiagnostics({
+        config: cfg,
+        ...(candidateModel ? { candidateModel } : {}),
+      }));
 
   const initialConfig = resolveConfig();
   const rateLimiter = new SlidingWindowRateLimiter(
@@ -270,6 +291,60 @@ export function createServerApp(options: CreateServerAppOptions = {}): Express {
       });
     }
   });
+
+  const handleGeminiDiagnostics = async (req: Request, res: Response): Promise<void> => {
+    const liveConfig = resolveConfig();
+    if (!liveConfig.setupAdminToken) {
+      res.status(503).json({
+        ok: false,
+        error: 'SETUP_ADMIN_TOKEN must be configured on the server to access diagnostics.',
+      });
+      return;
+    }
+
+    const auth = req.header('authorization') ?? '';
+    const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+    if (!token || !timingSafeCompare(token, liveConfig.setupAdminToken)) {
+      res.status(401).json({ ok: false, error: 'Unauthorized diagnostic request.' });
+      return;
+    }
+
+    try {
+      const compareQuery = String(req.query?.compare ?? '').toLowerCase();
+      const candidateQuery =
+        typeof req.query?.candidate === 'string' ? req.query.candidate.trim() : '';
+      const candidateBody =
+        typeof req.body?.candidateModel === 'string'
+          ? req.body.candidateModel.trim()
+          : '';
+      const candidateModel = candidateQuery || candidateBody || undefined;
+      const shouldCompare =
+        compareQuery === '1' ||
+        compareQuery === 'true' ||
+        req.body?.compare === true ||
+        Boolean(candidateModel);
+
+      if (shouldCompare) {
+        const comparison = await executeGeminiModelComparison(liveConfig, candidateModel);
+        res.status(200).json({ ok: comparison.summary.allCandidatePassed, comparison });
+        return;
+      }
+
+      const report = await executeGeminiDiagnostics(liveConfig);
+      res.status(200).json({ ok: report.summary.allPassed, report });
+    } catch (error) {
+      log('error', 'gemini_diagnostic_failed', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      res.status(500).json({
+        ok: false,
+        error: 'Failed to execute Gemini diagnostic.',
+      });
+    }
+  };
+
+  app.get('/api/diagnostics/gemini', handleGeminiDiagnostics);
+  app.post('/api/diagnostics/gemini', handleGeminiDiagnostics);
 
   app.post('/api/telegram/webhook', async (req: Request, res: Response) => {
     const liveConfig = resolveConfig();
