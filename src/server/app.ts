@@ -1,12 +1,16 @@
 import crypto from 'node:crypto';
+import { waitUntil } from '@vercel/functions';
 import express, { type Express, type Request, type Response } from 'express';
-import { getConfig } from './config.ts';
+import { getConfig, type AppConfig } from './config.ts';
 import { createJarvisIntegrations } from './integrations/registry.ts';
 import { isFfmpegAvailable } from './services/audio.ts';
 import { getStorageRepository } from './services/database.ts';
-import { processAuthorizedTelegramMessage } from './services/jarvis.ts';
+import {
+  processAuthorizedTelegramMessage,
+  type ProcessUpdateResult,
+} from './services/jarvis.ts';
 import { TelegramApiClient } from './services/telegram.ts';
-import type { ServiceHealthResponse } from './types.ts';
+import type { ServiceHealthResponse, ValidatedTelegramInput } from './types.ts';
 import { log } from './utils/logger.ts';
 import {
   isAuthorizedTelegramUser,
@@ -15,6 +19,23 @@ import {
   validateTelegramUpdate,
   verifyTelegramSecretToken,
 } from './utils/security.ts';
+
+const BACKGROUND_EXECUTION_LIMIT_MS = 120_000;
+
+export interface CreateServerAppOptions {
+  getConfigOverride?: () => AppConfig;
+  scheduleBackground?: (promise: Promise<unknown>) => void;
+  processMessage?: (
+    input: ValidatedTelegramInput,
+    config: AppConfig,
+  ) => Promise<ProcessUpdateResult>;
+  sendTelegramErrorNotice?: (
+    chatId: number,
+    messageId: number,
+    text: string,
+    config: AppConfig,
+  ) => Promise<void>;
+}
 
 function isPublicHttpsUrl(rawUrl: string): { ok: true; url: string } | { ok: false; error: string } {
   let parsed: URL;
@@ -38,7 +59,10 @@ function isPublicHttpsUrl(rawUrl: string): { ok: true; url: string } | { ok: fal
     host.startsWith('169.254.') ||
     /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
   ) {
-    return { ok: false, error: 'Webhook URL must point to a public hostname, not a private or local address.' };
+    return {
+      ok: false,
+      error: 'Webhook URL must point to a public hostname, not a private or local address.',
+    };
   }
 
   return { ok: true, url: parsed.toString().replace(/\/+$/, '') };
@@ -50,20 +74,53 @@ function timingSafeCompare(a: string, b: string): boolean {
   return crypto.timingSafeEqual(hashA, hashB);
 }
 
-export function createServerApp(): Express {
+async function runWithExecutionBound<T>(
+  promise: Promise<T>,
+  limitMs: number,
+): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`Background task exceeded ${limitMs}ms execution bound.`));
+        }, limitMs);
+      }),
+    ]);
+  } finally {
+    if (timer) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+export function createServerApp(options: CreateServerAppOptions = {}): Express {
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '1mb' }));
 
-  const config = getConfig();
+  const resolveConfig = options.getConfigOverride ?? getConfig;
+  const scheduleBackground =
+    options.scheduleBackground ?? ((promise: Promise<unknown>) => waitUntil(promise));
+  const runMessageProcessor =
+    options.processMessage ?? processAuthorizedTelegramMessage;
+  const notifyTelegramError =
+    options.sendTelegramErrorNotice ??
+    (async (chatId: number, messageId: number, text: string, cfg: AppConfig) => {
+      const telegram = new TelegramApiClient(cfg.telegramBotToken);
+      await telegram.sendTextMessage(chatId, text, messageId);
+    });
+
+  const initialConfig = resolveConfig();
   const rateLimiter = new SlidingWindowRateLimiter(
-    config.rateLimitMaxRequests,
-    config.rateLimitWindowMs,
+    initialConfig.rateLimitMaxRequests,
+    initialConfig.rateLimitWindowMs,
   );
   const deduplicator = new UpdateDeduplicator();
 
   app.get('/api/health', async (_req: Request, res: Response) => {
-    const liveConfig = getConfig();
+    const liveConfig = resolveConfig();
     const storage = getStorageRepository(liveConfig);
     const integrations = createJarvisIntegrations(storage);
     const ffmpegAvailable = await isFfmpegAvailable();
@@ -96,7 +153,7 @@ export function createServerApp(): Express {
   });
 
   app.get('/api/telegram/webhook-info', async (_req: Request, res: Response) => {
-    const liveConfig = getConfig();
+    const liveConfig = resolveConfig();
     if (!liveConfig.telegramBotToken) {
       res.status(503).json({
         ok: false,
@@ -137,7 +194,7 @@ export function createServerApp(): Express {
   });
 
   app.post('/api/telegram/setup', async (req: Request, res: Response) => {
-    const liveConfig = getConfig();
+    const liveConfig = resolveConfig();
 
     if (liveConfig.setupAdminToken) {
       const auth = req.header('authorization') ?? '';
@@ -215,7 +272,7 @@ export function createServerApp(): Express {
   });
 
   app.post('/api/telegram/webhook', async (req: Request, res: Response) => {
-    const liveConfig = getConfig();
+    const liveConfig = resolveConfig();
 
     // 1. Verify webhook secret token
     if (!liveConfig.telegramWebhookSecret) {
@@ -250,13 +307,19 @@ export function createServerApp(): Express {
         chatType: input.chatType,
         userId: input.userId,
       });
-      res.status(200).json({ ok: true, ignored: true, reason: 'Private chats only.' });
+      res.status(403).json({ ok: false, error: 'Private chats only.' });
       return;
     }
 
     if (!isAuthorizedTelegramUser(input.userId, liveConfig.allowedTelegramUserIds)) {
       log('warn', 'telegram_unauthorized_user_blocked', { userId: input.userId });
-      res.status(200).json({ ok: true, ignored: true, reason: 'Unauthorized user.' });
+      res.status(403).json({ ok: false, error: 'Unauthorized Telegram user.' });
+      return;
+    }
+
+    if (!liveConfig.telegramBotToken) {
+      log('error', 'telegram_bot_token_missing');
+      res.status(503).json({ ok: false, error: 'TELEGRAM_BOT_TOKEN not configured.' });
       return;
     }
 
@@ -274,28 +337,66 @@ export function createServerApp(): Express {
         userId: input.userId,
         retryAfterSeconds: rate.retryAfterSeconds,
       });
-      if (liveConfig.telegramBotToken) {
-        const telegram = new TelegramApiClient(liveConfig.telegramBotToken);
-        await telegram
-          .sendTextMessage(
-            input.chatId,
-            `Rate limit reached. Please wait ${rate.retryAfterSeconds} seconds before sending another message.`,
-            input.messageId,
-          )
-          .catch(() => undefined);
-      }
+      const rateLimitNotice = notifyTelegramError(
+        input.chatId,
+        input.messageId,
+        `Too many requests. Please wait ${rate.retryAfterSeconds} seconds before sending another message.`,
+        liveConfig,
+      ).catch((err) => {
+        log('error', 'telegram_rate_limit_notice_failed', {
+          updateId: input.updateId,
+          chatId: input.chatId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+      scheduleBackground(rateLimitNotice);
       res.status(200).json({ ok: true, rateLimited: true });
       return;
     }
 
-    if (!liveConfig.telegramBotToken) {
-      res.status(503).json({ ok: false, error: 'TELEGRAM_BOT_TOKEN not configured.' });
-      return;
-    }
+    // 6. Register bounded background processing with waitUntil BEFORE returning HTTP 200
+    const startedAt = Date.now();
+    const backgroundPromise = (async () => {
+      try {
+        const result = await runWithExecutionBound(
+          runMessageProcessor(input, liveConfig),
+          BACKGROUND_EXECUTION_LIMIT_MS,
+        );
+        log('info', 'telegram_background_completed', {
+          updateId: input.updateId,
+          userId: input.userId,
+          modality: input.modality,
+          action: result.action,
+          durationMs: Date.now() - startedAt,
+        });
+      } catch (error) {
+        log('error', 'telegram_background_failed', {
+          updateId: input.updateId,
+          userId: input.userId,
+          chatId: input.chatId,
+          modality: input.modality,
+          durationMs: Date.now() - startedAt,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        try {
+          await notifyTelegramError(
+            input.chatId,
+            input.messageId,
+            'I ran into an unexpected error while processing your request. Please try again.',
+            liveConfig,
+          );
+        } catch (notifyErr) {
+          log('error', 'telegram_error_notice_failed', {
+            updateId: input.updateId,
+            chatId: input.chatId,
+            error: notifyErr instanceof Error ? notifyErr.message : String(notifyErr),
+          });
+        }
+      }
+    })();
 
-    // 6. Process message end-to-end and respond 200 to Telegram
-    const result = await processAuthorizedTelegramMessage(input, liveConfig);
-    res.status(200).json({ ok: true, ...result });
+    scheduleBackground(backgroundPromise);
+    res.status(200).json({ ok: true, accepted: true, updateId: input.updateId });
   });
 
   return app;

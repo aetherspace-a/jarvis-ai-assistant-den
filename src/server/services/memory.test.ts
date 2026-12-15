@@ -62,8 +62,10 @@ test('in-memory storage persists user, messages, memories, and reminders', async
   assert.equal(reminders.length, 1);
   assert.equal(history.length, 1);
 
-  const instruction = buildJarvisSystemInstruction(user, memories, reminders, true);
+  const instruction = buildJarvisSystemInstruction(user, memories, reminders, false);
   assert.ok(instruction.includes('Prefers concise voice briefings at 8 AM.'));
   assert.ok(instruction.includes('Review quarterly roadmap'));
+  assert.ok(instruction.includes('Write strictly in plain text'));
+  assert.ok(instruction.includes('Never say "Certainly!"'));
   assert.ok(formatMemoriesSummary(memories).includes('morning_briefing'));
 });

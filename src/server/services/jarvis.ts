@@ -74,6 +74,8 @@ export async function processAuthorizedTelegramMessage(
     config.defaultTtsVoice,
   );
 
+  let forcedSpeak = false;
+
   // 1. Handle slash commands for text messages
   if (input.modality === 'text') {
     const command = parseTelegramCommand(input.text);
@@ -81,19 +83,19 @@ export async function processAuthorizedTelegramMessage(
       switch (command.type) {
         case 'start': {
           const greeting = [
-            `Good day${user.firstName ? `, ${user.firstName}` : ''}. I am JARVIS, your personal AI assistant.`,
+            `Good day${user.firstName ? `, ${user.firstName}` : ''}. I am JARVIS.`,
             '',
-            'Send me any text message, voice note, document, or image. When you speak to me via voice message, I transcribe your audio, reason with your persistent memory, and reply with a spoken voice message.',
+            'Send a text message, voice note, document, or image whenever you need assistance.',
             '',
             'Commands:',
-            '/voice auto — Voice replies for voice notes (default)',
-            '/voice always — Always reply with spoken audio',
-            '/voice text — Text-only replies',
-            '/speak <prompt> — Force a spoken voice reply',
-            '/memory — View stored long-term memories',
-            '/reminders — View pending reminders',
-            '/reset — Clear conversation history (keeps long-term memory)',
-            '/status — Check service & integration readiness',
+            '/voice auto - Voice replies for voice notes (default)',
+            '/voice always - Always reply with audio',
+            '/voice text - Text replies only',
+            '/speak <prompt> - Request a spoken response',
+            '/memory - View stored memories',
+            '/reminders - View pending reminders',
+            '/reset - Clear recent conversation history',
+            '/status - Check system status',
           ].join('\n');
           await telegram.sendTextMessage(input.chatId, greeting, input.messageId);
           return { handled: true, action: 'command_start' };
@@ -101,13 +103,13 @@ export async function processAuthorizedTelegramMessage(
 
         case 'help': {
           const helpText = [
-            'JARVIS Commands:',
-            '/voice auto | always | text — Control voice reply mode',
-            '/speak <message> — Reply with a spoken voice message',
-            '/memory — Inspect stored long-term memories',
-            '/reminders — List pending reminders',
-            '/reset — Clear recent conversation history',
-            '/status — Check active capabilities & storage mode',
+            'Available commands:',
+            '/voice auto | always | text - Set voice reply mode',
+            '/speak <message> - Reply with a spoken message',
+            '/memory - View stored memories',
+            '/reminders - View pending reminders',
+            '/reset - Clear recent conversation history',
+            '/status - Check system status',
           ].join('\n');
           await telegram.sendTextMessage(input.chatId, helpText, input.messageId);
           return { handled: true, action: 'command_help' };
@@ -117,12 +119,14 @@ export async function processAuthorizedTelegramMessage(
           const memories = await storage.listMemories(user.telegramUserId, 50);
           const reminders = await storage.listReminders(user.telegramUserId, 'pending');
           const statusMsg = [
-            'JARVIS System Status:',
+            'System status:',
             `- Storage: ${storage.mode === 'supabase' ? 'Supabase PostgreSQL' : 'In-Memory Fallback'}`,
-            `- Voice Mode: ${user.voiceMode} (${user.preferredVoice})`,
-            `- Stored Memories: ${memories.length}`,
-            `- Pending Reminders: ${reminders.length}`,
-            `- Integrations: ${integrations.map((i) => `${i.name} (${i.status})`).join(', ')}`,
+            `- Voice mode: ${user.voiceMode} (${user.preferredVoice})`,
+            `- Stored memories: ${memories.length}`,
+            `- Pending reminders: ${reminders.length}`,
+            `- Integrations: ${integrations
+              .map((i) => `${i.name} (${i.status === 'active' ? 'available' : 'unavailable'})`)
+              .join(', ')}`,
           ].join('\n');
           await telegram.sendTextMessage(input.chatId, statusMsg, input.messageId);
           return { handled: true, action: 'command_status' };
@@ -132,7 +136,7 @@ export async function processAuthorizedTelegramMessage(
           const count = await storage.clearConversationHistory(user.telegramUserId);
           await telegram.sendTextMessage(
             input.chatId,
-            `Cleared ${count} recent conversation messages. Your long-term memories and reminders remain intact.`,
+            `Cleared ${count} recent conversation messages. Your stored memories and reminders remain intact.`,
             input.messageId,
           );
           return { handled: true, action: 'command_reset' };
@@ -170,7 +174,7 @@ export async function processAuthorizedTelegramMessage(
           await storage.updateUserVoiceMode(user.telegramUserId, command.mode);
           await telegram.sendTextMessage(
             input.chatId,
-            `Voice reply mode set to "${command.mode}".`,
+            `Voice reply mode set to ${command.mode}.`,
             input.messageId,
           );
           return { handled: true, action: 'command_voice_updated' };
@@ -180,20 +184,18 @@ export async function processAuthorizedTelegramMessage(
           if (!command.prompt) {
             await telegram.sendTextMessage(
               input.chatId,
-              'Please provide a prompt after /speak, for example: /speak Brief me on today’s priorities.',
+              'Include a prompt after /speak, for example: /speak Brief me on today’s priorities.',
               input.messageId,
             );
             return { handled: true, action: 'command_speak_empty' };
           }
+          forcedSpeak = true;
           input = { ...input, text: command.prompt };
           break;
         }
       }
     }
   }
-
-  const forcedSpeak =
-    input.modality === 'text' && parseTelegramCommand(input.text)?.type === 'speak';
 
   const shouldReplyWithVoice =
     forcedSpeak ||
@@ -221,7 +223,7 @@ export async function processAuthorizedTelegramMessage(
       if (!transcript) {
         await telegram.sendTextMessage(
           input.chatId,
-          'I could not clearly hear any speech in that voice message. Could you try sending it again?',
+          'I could not make out any speech in that voice note. Please send it again.',
           input.messageId,
         );
         return { handled: true, action: 'empty_voice_transcript' };
@@ -250,7 +252,7 @@ export async function processAuthorizedTelegramMessage(
           fileName,
         };
         userPrompt =
-          input.caption || `Analyze the attached PDF (${fileName}) and summarize key takeaways.`;
+          input.caption || `Analyze the attached PDF (${fileName}) and summarize the key points.`;
       } else if (isTextDocument(fileName, mimeType)) {
         attachment = {
           kind: 'text_file',
@@ -258,11 +260,11 @@ export async function processAuthorizedTelegramMessage(
           textContent: buffer.toString('utf8'),
         };
         userPrompt =
-          input.caption || `Analyze the attached file (${fileName}) and summarize key details.`;
+          input.caption || `Analyze the attached file (${fileName}) and summarize the key details.`;
       } else {
         await telegram.sendTextMessage(
           input.chatId,
-          `Received "${fileName}" (${mimeType}). File analysis currently supports images, PDFs, and text/code/CSV/JSON documents.`,
+          `Received "${fileName}" (${mimeType}). I can currently analyze images, PDFs, and text, code, CSV, or JSON files.`,
           input.messageId,
         );
         return { handled: true, action: 'unsupported_file_type' };
@@ -291,7 +293,7 @@ export async function processAuthorizedTelegramMessage(
       config.historyWindowSize,
     );
 
-    // 4. Generate intelligent reply with Gemini + tool calling
+    // 4. Generate reply with Gemini + tool calling
     const reply = await generateJarvisReply({
       systemInstruction,
       historyTranscript,
@@ -313,6 +315,7 @@ export async function processAuthorizedTelegramMessage(
       content: userPrompt,
       metadata: {
         messageId: input.messageId,
+        updateId: input.updateId,
         ...(input.fileName ? { fileName: input.fileName } : {}),
       },
     });
@@ -328,7 +331,7 @@ export async function processAuthorizedTelegramMessage(
       },
     });
 
-    // 6. Deliver response (voice note + optional text transcript/details)
+    // 6. Deliver response (voice note + optional plain text follow-up)
     if (shouldReplyWithVoice) {
       const spokenText = prepareTextForSpeech(reply.text);
       try {
@@ -348,8 +351,8 @@ export async function processAuthorizedTelegramMessage(
           replyToMessageId: input.messageId,
         });
 
-        // If full response has code, links, or was shortened for speech, also send text
-        if (reply.text.length > spokenText.length + 80 || /https?:\/\/|```/.test(reply.text)) {
+        // If response contains URLs or was shortened for speech, also send plain text
+        if (reply.text.length > spokenText.length + 80 || /https?:\/\//.test(reply.text)) {
           await telegram.sendTextMessage(input.chatId, reply.text);
         }
         return {
@@ -387,11 +390,14 @@ export async function processAuthorizedTelegramMessage(
     }
 
     log('error', 'jarvis_processing_error', {
+      updateId: input.updateId,
+      userId: input.userId,
+      modality: input.modality,
       error: error instanceof Error ? error.message : String(error),
     });
     await telegram.sendTextMessage(
       input.chatId,
-      'I encountered a temporary error while processing that request. Please try again shortly.',
+      'I ran into a temporary issue handling that request. Please try again shortly.',
       input.messageId,
     );
     return { handled: true, action: 'error_notified' };

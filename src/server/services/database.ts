@@ -246,6 +246,15 @@ class SupabaseStorageRepository implements StorageRepository {
     });
   }
 
+  private fail(operation: string, message: string, meta?: Record<string, unknown>): never {
+    log('error', 'supabase_query_failed', {
+      operation,
+      error: message,
+      ...meta,
+    });
+    throw new Error(`Supabase ${operation} failed: ${message}`);
+  }
+
   async upsertUser(input: UpsertUserInput, defaultVoice: TtsVoiceName): Promise<JarvisUser> {
     const { data: existing, error: fetchError } = await this.client
       .from('users')
@@ -254,7 +263,7 @@ class SupabaseStorageRepository implements StorageRepository {
       .maybeSingle();
 
     if (fetchError) {
-      throw new Error(`Supabase user lookup failed: ${fetchError.message}`);
+      this.fail('user_lookup', fetchError.message, { telegramUserId: input.telegramUserId });
     }
 
     const now = new Date().toISOString();
@@ -275,7 +284,9 @@ class SupabaseStorageRepository implements StorageRepository {
       .single();
 
     if (error || !data) {
-      throw new Error(`Supabase user upsert failed: ${error?.message ?? 'no data'}`);
+      this.fail('user_upsert', error?.message ?? 'no data returned', {
+        telegramUserId: input.telegramUserId,
+      });
     }
 
     return mapUserRow(data);
@@ -296,7 +307,7 @@ class SupabaseStorageRepository implements StorageRepository {
       .maybeSingle();
 
     if (error) {
-      throw new Error(`Supabase voice mode update failed: ${error.message}`);
+      this.fail('voice_mode_update', error.message, { telegramUserId });
     }
     return data ? mapUserRow(data) : null;
   }
@@ -316,7 +327,10 @@ class SupabaseStorageRepository implements StorageRepository {
       .single();
 
     if (error || !data) {
-      throw new Error(`Supabase message insert failed: ${error?.message ?? 'no data'}`);
+      this.fail('message_insert', error?.message ?? 'no data returned', {
+        telegramUserId: input.telegramUserId,
+        role: input.role,
+      });
     }
 
     return mapMessageRow(data);
@@ -334,7 +348,7 @@ class SupabaseStorageRepository implements StorageRepository {
       .limit(Math.max(1, limit));
 
     if (error) {
-      throw new Error(`Supabase message fetch failed: ${error.message}`);
+      this.fail('message_fetch', error.message, { telegramUserId });
     }
 
     return (data ?? []).reverse().map(mapMessageRow);
@@ -348,7 +362,7 @@ class SupabaseStorageRepository implements StorageRepository {
       .select('id');
 
     if (error) {
-      throw new Error(`Supabase history clear failed: ${error.message}`);
+      this.fail('history_clear', error.message, { telegramUserId });
     }
     return data?.length ?? 0;
   }
@@ -372,7 +386,10 @@ class SupabaseStorageRepository implements StorageRepository {
       .single();
 
     if (error || !data) {
-      throw new Error(`Supabase memory upsert failed: ${error?.message ?? 'no data'}`);
+      this.fail('memory_upsert', error?.message ?? 'no data returned', {
+        telegramUserId: input.telegramUserId,
+        memoryKey: cleanKey,
+      });
     }
 
     return mapMemoryRow(data);
@@ -388,7 +405,7 @@ class SupabaseStorageRepository implements StorageRepository {
       .limit(limit);
 
     if (error) {
-      throw new Error(`Supabase memory list failed: ${error.message}`);
+      this.fail('memory_list', error.message, { telegramUserId });
     }
 
     return (data ?? []).map(mapMemoryRow);
@@ -403,7 +420,7 @@ class SupabaseStorageRepository implements StorageRepository {
       .select('id');
 
     if (error) {
-      throw new Error(`Supabase memory delete failed: ${error.message}`);
+      this.fail('memory_delete', error.message, { telegramUserId, memoryKey });
     }
     return (data?.length ?? 0) > 0;
   }
@@ -422,7 +439,9 @@ class SupabaseStorageRepository implements StorageRepository {
       .single();
 
     if (error || !data) {
-      throw new Error(`Supabase reminder insert failed: ${error?.message ?? 'no data'}`);
+      this.fail('reminder_insert', error?.message ?? 'no data returned', {
+        telegramUserId: input.telegramUserId,
+      });
     }
 
     return mapReminderRow(data);
@@ -445,7 +464,7 @@ class SupabaseStorageRepository implements StorageRepository {
 
     const { data, error } = await query;
     if (error) {
-      throw new Error(`Supabase reminder list failed: ${error.message}`);
+      this.fail('reminder_list', error.message, { telegramUserId, status });
     }
 
     return (data ?? []).map(mapReminderRow);
@@ -473,7 +492,10 @@ class SupabaseStorageRepository implements StorageRepository {
       .single();
 
     if (error || !data) {
-      throw new Error(`Supabase reminder complete failed: ${error?.message ?? 'no data'}`);
+      this.fail('reminder_complete', error?.message ?? 'no data returned', {
+        telegramUserId,
+        reminderId: target.id,
+      });
     }
 
     return mapReminderRow(data);
@@ -496,7 +518,12 @@ class SupabaseStorageRepository implements StorageRepository {
       result: result ?? null,
     });
     if (error) {
-      log('warn', 'supabase_integration_task_log_failed', { message: error.message });
+      log('error', 'supabase_integration_task_log_failed', {
+        telegramUserId,
+        integrationName,
+        action,
+        error: error.message,
+      });
     }
   }
 }
@@ -552,22 +579,32 @@ function mapReminderRow(row: Record<string, unknown>): ReminderRecord {
 }
 
 let cachedRepo: StorageRepository | null = null;
+let cachedRepoKey = '';
 
 export function getStorageRepository(config: AppConfig): StorageRepository {
-  if (cachedRepo) {
+  const hasSupabase = Boolean(config.supabaseUrl && config.supabaseServiceRoleKey);
+  const repoKey = hasSupabase ? `supabase:${config.supabaseUrl}` : 'memory-fallback';
+
+  if (cachedRepo && cachedRepoKey === repoKey) {
     return cachedRepo;
   }
 
-  if (config.supabaseUrl && config.supabaseServiceRoleKey) {
+  if (hasSupabase) {
     cachedRepo = new SupabaseStorageRepository(
       config.supabaseUrl,
       config.supabaseServiceRoleKey,
     );
+    cachedRepoKey = repoKey;
     return cachedRepo;
   }
 
-  log('warn', 'supabase_not_configured_using_memory_fallback');
+  if (config.nodeEnv === 'production') {
+    log('error', 'supabase_credentials_missing_in_production');
+  } else {
+    log('warn', 'supabase_not_configured_using_memory_fallback');
+  }
   cachedRepo = new InMemoryStorageRepository();
+  cachedRepoKey = repoKey;
   return cachedRepo;
 }
 

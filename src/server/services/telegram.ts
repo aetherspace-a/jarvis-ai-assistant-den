@@ -2,6 +2,7 @@ import { log } from '../utils/logger.ts';
 import { sanitizeTelegramFilePath } from '../utils/security.ts';
 
 const TELEGRAM_API_BASE = 'https://api.telegram.org';
+const TELEGRAM_HTTP_TIMEOUT_MS = 25_000;
 const MAX_TELEGRAM_MESSAGE_CHARS = 4_000;
 
 interface TelegramApiResponse<T> {
@@ -9,6 +10,99 @@ interface TelegramApiResponse<T> {
   result?: T;
   description?: string;
   error_code?: number;
+}
+
+export function formatTelegramPlainText(text: string): string {
+  const normalized = text
+    .replace(/\r\n/g, '\n')
+    // Remove fenced code block delimiters while keeping inner text
+    .replace(/```[a-zA-Z0-9_-]*\n?([\s\S]*?)```/g, (_match, inner: string) => inner.trim())
+    // Remove inline code backticks
+    .replace(/`([^`\n]+)`/g, '$1')
+    // Convert Markdown links [label](url) -> label (url)
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_m, label: string, url: string) =>
+      label.trim() === url.trim() ? url : `${label.trim()} (${url})`,
+    )
+    // Strip Markdown headings (# Heading)
+    .replace(/^#{1,6}\s+/gm, '')
+    // Strip bold **text** and __text__
+    .replace(/\*\*([^*\n]+)\*\*/g, '$1')
+    .replace(/(^|\s)__([^_\n]+)__(?=\s|$|[.,!?;:])/g, '$1$2')
+    // Strip italic *text* and _text_ without corrupting snake_case identifiers
+    .replace(/(^|\s)\*([^*\n]+)\*(?=\s|$|[.,!?;:])/g, '$1$2')
+    .replace(/(^|\s)_([^_\n]+)_(?=\s|$|[.,!?;:])/g, '$1$2')
+    // Remove Markdown horizontal rules
+    .replace(/^\s*([-*_])\1{2,}\s*$/gm, '')
+    // Remove Markdown table separator rows (e.g. | --- | --- |)
+    .replace(/^\s*\|?(?:\s*:?-+:?\s*\|)+\s*:?-+:?\s*\|?\s*$/gm, '')
+    // Convert Markdown table pipe rows into clean plain lines
+    .replace(/^\s*\|(.+)\|\s*$/gm, (_m, row: string) =>
+      row
+        .split('|')
+        .map((cell) => cell.trim())
+        .filter((cell) => cell.length > 0)
+        .join(' - '),
+    )
+    // Collapse excess blank lines
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+  return normalized || 'Understood.';
+}
+
+export function splitTelegramText(text: string, maxChars: number): string[] {
+  const normalized = text.trim();
+  if (!normalized) {
+    return ['Understood.'];
+  }
+  if (normalized.length <= maxChars) {
+    return [normalized];
+  }
+
+  const chunks: string[] = [];
+  let remaining = normalized;
+  const minSplit = Math.floor(maxChars * 0.45);
+
+  while (remaining.length > maxChars) {
+    const window = remaining.slice(0, maxChars);
+
+    // 1. Prefer paragraph break
+    let splitAt = window.lastIndexOf('\n\n');
+    // 2. Otherwise line break
+    if (splitAt < minSplit) {
+      splitAt = window.lastIndexOf('\n');
+    }
+    // 3. Otherwise sentence boundary
+    if (splitAt < minSplit) {
+      const sentenceMatch = Math.max(
+        window.lastIndexOf('. '),
+        window.lastIndexOf('! '),
+        window.lastIndexOf('? '),
+      );
+      if (sentenceMatch >= minSplit) {
+        splitAt = sentenceMatch + 1;
+      }
+    }
+    // 4. Otherwise word boundary
+    if (splitAt < minSplit) {
+      splitAt = window.lastIndexOf(' ');
+    }
+    // 5. Hard fallback
+    if (splitAt < minSplit) {
+      splitAt = maxChars;
+    }
+
+    const chunk = remaining.slice(0, splitAt).trim();
+    if (chunk) {
+      chunks.push(chunk);
+    }
+    remaining = remaining.slice(splitAt).trim();
+  }
+
+  if (remaining.length > 0) {
+    chunks.push(remaining);
+  }
+  return chunks;
 }
 
 export class TelegramApiClient {
@@ -33,6 +127,7 @@ export class TelegramApiClient {
       method: body ? 'POST' : 'GET',
       headers: body ? { 'Content-Type': 'application/json' } : undefined,
       body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(TELEGRAM_HTTP_TIMEOUT_MS),
     });
 
     const data = (await res.json()) as TelegramApiResponse<T>;
@@ -89,7 +184,8 @@ export class TelegramApiClient {
     text: string,
     replyToMessageId?: number,
   ): Promise<void> {
-    const chunks = splitTelegramText(text, MAX_TELEGRAM_MESSAGE_CHARS);
+    const plainText = formatTelegramPlainText(text);
+    const chunks = splitTelegramText(plainText, MAX_TELEGRAM_MESSAGE_CHARS);
     for (let i = 0; i < chunks.length; i += 1) {
       await this.callJson('sendMessage', {
         chat_id: chatId,
@@ -127,7 +223,7 @@ export class TelegramApiClient {
       form.append('performer', 'JARVIS');
     }
     if (params.caption) {
-      form.append('caption', params.caption.slice(0, 1_000));
+      form.append('caption', formatTelegramPlainText(params.caption).slice(0, 1_000));
     }
     if (params.replyToMessageId) {
       form.append(
@@ -139,6 +235,7 @@ export class TelegramApiClient {
     const res = await fetch(`${this.baseUrl}/${params.method}`, {
       method: 'POST',
       body: form,
+      signal: AbortSignal.timeout(TELEGRAM_HTTP_TIMEOUT_MS),
     });
     const data = (await res.json()) as TelegramApiResponse<unknown>;
     if (!res.ok || !data.ok) {
@@ -169,7 +266,9 @@ export class TelegramApiClient {
 
     const safePath = sanitizeTelegramFilePath(fileInfo.file_path);
     const downloadUrl = `${TELEGRAM_API_BASE}/file/bot${this.botToken}/${safePath}`;
-    const res = await fetch(downloadUrl);
+    const res = await fetch(downloadUrl, {
+      signal: AbortSignal.timeout(TELEGRAM_HTTP_TIMEOUT_MS),
+    });
     if (!res.ok) {
       throw new Error(`Telegram file download failed with HTTP ${res.status}`);
     }
@@ -181,31 +280,4 @@ export class TelegramApiClient {
     }
     return { buffer, filePath: fileInfo.file_path };
   }
-}
-
-export function splitTelegramText(text: string, maxChars: number): string[] {
-  const normalized = text.trim();
-  if (!normalized) {
-    return ['(Empty response)'];
-  }
-  if (normalized.length <= maxChars) {
-    return [normalized];
-  }
-  const chunks: string[] = [];
-  let remaining = normalized;
-  while (remaining.length > maxChars) {
-    let splitAt = remaining.lastIndexOf('\n', maxChars);
-    if (splitAt < maxChars * 0.5) {
-      splitAt = remaining.lastIndexOf(' ', maxChars);
-    }
-    if (splitAt < maxChars * 0.5) {
-      splitAt = maxChars;
-    }
-    chunks.push(remaining.slice(0, splitAt).trim());
-    remaining = remaining.slice(splitAt).trim();
-  }
-  if (remaining.length > 0) {
-    chunks.push(remaining);
-  }
-  return chunks;
 }
