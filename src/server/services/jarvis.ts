@@ -405,6 +405,7 @@ export async function processAuthorizedTelegramMessage(
         const { buffer, filePath } = await telegram.downloadTelegramFile(
           input.fileId,
           config.maxUploadBytes,
+          'file_download',
         );
         const fileName = input.fileName || filePath.split('/').pop() || 'attachment';
         const mimeType = input.mimeType || 'application/octet-stream';
@@ -511,6 +512,7 @@ export async function processAuthorizedTelegramMessage(
     // 4. Generate reply with Gemini
     currentStage = 'generation';
     const reply = await generateReply({
+      model: config.geminiChatModel,
       systemInstruction,
       historyTranscript,
       userPrompt,

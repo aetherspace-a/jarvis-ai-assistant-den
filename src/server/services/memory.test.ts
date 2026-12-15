@@ -99,6 +99,12 @@ test('selectRelevantIntegrationIds skips heavy tools for simple chat and enables
   const smalltalk = selectRelevantIntegrationIds('Hey Jarvis, how are you?', false);
   assert.equal(smalltalk.size, 0);
 
+  const generalQuestion = selectRelevantIntegrationIds(
+    'Can you explain how photosynthesis works in simple terms?',
+    false,
+  );
+  assert.equal(generalQuestion.size, 0);
+
   const weather = selectRelevantIntegrationIds("What's the weather in Tokyo today?", false);
   assert.ok(weather.has('web_research'));
 

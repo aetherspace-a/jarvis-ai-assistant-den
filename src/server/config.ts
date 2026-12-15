@@ -13,6 +13,7 @@ export interface AppConfig {
   port: number;
   appUrl: string;
   geminiApiKey: string;
+  geminiChatModel: string;
   telegramBotToken: string;
   telegramWebhookSecret: string;
   allowedTelegramUserIds: number[];
@@ -53,12 +54,20 @@ function resolveVoice(raw: string | undefined): TtsVoiceName {
   return 'Kore';
 }
 
+export const DEFAULT_GEMINI_CHAT_MODEL = 'gemini-3.8-flash';
+
+export function resolveGeminiChatModel(raw: string | undefined): string {
+  const trimmed = (raw ?? '').trim();
+  return trimmed || DEFAULT_GEMINI_CHAT_MODEL;
+}
+
 export function getConfig(): AppConfig {
   return {
     nodeEnv: process.env.NODE_ENV ?? 'development',
     port: parsePositiveInt(process.env.PORT, 3000),
     appUrl: (process.env.APP_URL ?? '').trim().replace(/\/+$/, ''),
     geminiApiKey: (process.env.GEMINI_API_KEY ?? '').trim(),
+    geminiChatModel: resolveGeminiChatModel(process.env.GEMINI_CHAT_MODEL),
     telegramBotToken: (process.env.TELEGRAM_BOT_TOKEN ?? '').trim(),
     telegramWebhookSecret: (process.env.TELEGRAM_WEBHOOK_SECRET ?? '').trim(),
     allowedTelegramUserIds: parseAllowedUserIds(process.env.TELEGRAM_ALLOWED_USER_ID),

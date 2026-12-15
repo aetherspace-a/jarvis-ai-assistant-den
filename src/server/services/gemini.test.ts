@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { classifyGeminiError, runGeminiCall, withTimeout } from './gemini.ts';
+import {
+  classifyGeminiError,
+  resolveGenerationConfigForModel,
+  runGeminiCall,
+  withTimeout,
+} from './gemini.ts';
 
 test('withTimeout resolves fast operations and rejects stalled operations cleanly', async () => {
   const fast = await withTimeout(async () => 'ok', 500, 'fast_op');
@@ -17,8 +22,21 @@ test('withTimeout resolves fast operations and rejects stalled operations cleanl
   );
 });
 
+test('resolveGenerationConfigForModel avoids unsupported params for gemini-3.8-flash', () => {
+  const flashConfig = resolveGenerationConfigForModel('gemini-3.8-flash');
+  assert.deepEqual(flashConfig, { thinking_level: 'low' });
+  assert.equal('temperature' in flashConfig, false);
+  assert.equal('max_output_tokens' in flashConfig, false);
+
+  const liteConfig = resolveGenerationConfigForModel('gemini-3.5-flash-lite');
+  assert.deepEqual(liteConfig, { thinking_level: 'minimal' });
+});
+
 test('classifyGeminiError distinguishes transcription timeout, unsupported audio, quota, and auth', () => {
-  const timeoutErr = classifyGeminiError(new Error('transcribe_audio timed out after 20000ms'), 'transcription');
+  const timeoutErr = classifyGeminiError(
+    new Error('transcribe_audio timed out after 20000ms'),
+    'transcription',
+  );
   assert.equal(timeoutErr.kind, 'TIMEOUT');
   assert.ok(timeoutErr.message.includes('Voice transcription took too long'));
 
@@ -35,12 +53,12 @@ test('classifyGeminiError distinguishes transcription timeout, unsupported audio
   assert.equal(authErr.kind, 'AUTH');
 });
 
-test('runGeminiCall does not retry timeout, auth, or quota errors and limits transient retries', async () => {
+test('runGeminiCall enforces total timeout budget and limits transient retries', async () => {
   let timeoutAttempts = 0;
   await assert.rejects(
     () =>
       runGeminiCall(
-        { operation: 'slow_gemini', model: 'gemini-4-hydrogen', timeoutMs: 25, maxRetries: 1 },
+        { operation: 'slow_gemini', model: 'gemini-3.8-flash', timeoutMs: 25, maxRetries: 1 },
         async () => {
           timeoutAttempts += 1;
           await new Promise((resolve) => setTimeout(resolve, 150));
@@ -55,7 +73,7 @@ test('runGeminiCall does not retry timeout, auth, or quota errors and limits tra
   await assert.rejects(
     () =>
       runGeminiCall(
-        { operation: 'quota_gemini', model: 'gemini-4-hydrogen', maxRetries: 1 },
+        { operation: 'quota_gemini', model: 'gemini-3.8-flash', maxRetries: 1 },
         async () => {
           quotaAttempts += 1;
           throw new Error('429 RESOURCE_EXHAUSTED');
@@ -67,7 +85,7 @@ test('runGeminiCall does not retry timeout, auth, or quota errors and limits tra
 
   let transientAttempts = 0;
   const recovered = await runGeminiCall(
-    { operation: 'transient_gemini', model: 'gemini-4-hydrogen', maxRetries: 1 },
+    { operation: 'transient_gemini', model: 'gemini-3.8-flash', maxRetries: 1 },
     async () => {
       transientAttempts += 1;
       if (transientAttempts === 1) {
@@ -78,4 +96,19 @@ test('runGeminiCall does not retry timeout, auth, or quota errors and limits tra
   );
   assert.equal(recovered, 'recovered');
   assert.equal(transientAttempts, 2);
+
+  let exhaustedAttempts = 0;
+  await assert.rejects(
+    () =>
+      runGeminiCall(
+        { operation: 'budget_exhausted', model: 'gemini-3.8-flash', timeoutMs: 40, maxRetries: 1 },
+        async () => {
+          exhaustedAttempts += 1;
+          await new Promise((resolve) => setTimeout(resolve, 35));
+          throw new Error('ECONNRESET');
+        },
+      ),
+    /Gemini request failed: ECONNRESET/,
+  );
+  assert.equal(exhaustedAttempts, 1);
 });

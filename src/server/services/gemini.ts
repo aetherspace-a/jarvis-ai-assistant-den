@@ -1,4 +1,5 @@
 import { GoogleGenAI } from '@google/genai';
+import { resolveGeminiChatModel } from '../config.ts';
 import type {
   GeminiFunctionTool,
   IntegrationContext,
@@ -7,11 +8,11 @@ import type {
 } from '../types.ts';
 import { log, logStageTiming } from '../utils/logger.ts';
 
-export const GEMINI_GENERATION_TIMEOUT_MS = 32_000;
-export const GEMINI_MULTIMODAL_TIMEOUT_MS = 40_000;
+export const GEMINI_GENERATION_TIMEOUT_MS = 25_000;
+export const GEMINI_MULTIMODAL_TIMEOUT_MS = 35_000;
 export const TRANSCRIPTION_TIMEOUT_MS = 20_000;
 export const TTS_TIMEOUT_MS = 20_000;
-export const TOOL_EXECUTION_TIMEOUT_MS = 20_000;
+export const TOOL_EXECUTION_TIMEOUT_MS = 18_000;
 export const WEB_RESEARCH_TIMEOUT_MS = 20_000;
 const MAX_TRANSIENT_RETRIES = 1;
 const MAX_TOOL_ROUNDS = 2;
@@ -48,6 +49,15 @@ function ensureClients(): { ai: GoogleGenAI; audioAi: GoogleGenAI } {
     cachedKey = apiKey;
   }
   return { ai: sharedAi, audioAi: sharedAudioAi };
+}
+
+export function resolveGenerationConfigForModel(model: string): {
+  thinking_level: 'minimal' | 'low';
+} {
+  if (model === 'gemini-3.5-flash-lite') {
+    return { thinking_level: 'minimal' };
+  }
+  return { thinking_level: 'low' };
 }
 
 export type GeminiErrorKind =
@@ -161,8 +171,25 @@ export async function runGeminiCall<T>(
   const startedAt = Date.now();
 
   while (true) {
+    const elapsedMs = Date.now() - startedAt;
+    const remainingBudgetMs = timeoutMs - elapsedMs;
+    if (remainingBudgetMs <= 0) {
+      const timeoutError = classifyGeminiError(
+        new Error(`${options.operation} timed out after ${timeoutMs}ms`),
+        errorContext,
+      );
+      log('error', 'gemini_request_timeout', {
+        operation: options.operation,
+        model: options.model,
+        timeoutMs,
+        durationMs: elapsedMs,
+        attempt,
+      });
+      throw timeoutError;
+    }
+
     try {
-      return await withTimeout(fn, timeoutMs, options.operation);
+      return await withTimeout(fn, remainingBudgetMs, options.operation);
     } catch (error) {
       const classified = classifyGeminiError(error, errorContext);
       const durationMs = Date.now() - startedAt;
@@ -193,7 +220,8 @@ export async function runGeminiCall<T>(
         throw classified;
       }
 
-      if (attempt >= maxRetries) {
+      const remainingAfterError = timeoutMs - durationMs;
+      if (attempt >= maxRetries || remainingAfterError < 2_000) {
         log('error', 'gemini_upstream_error', {
           operation: options.operation,
           model: options.model,
@@ -229,102 +257,44 @@ export async function transcribeAudioWithGemini(
     );
   }
 
-  const { ai, audioAi } = ensureClients();
+  const { audioAi } = ensureClients();
   const base64Audio = audioBuffer.toString('base64');
   const startedAt = Date.now();
+  const model = 'gemini-3.5-transcribe';
 
-  try {
-    const interaction = await runGeminiCall(
-      {
-        operation: 'transcribe_audio',
-        model: 'gemini-3.5-transcribe',
-        timeoutMs: TRANSCRIPTION_TIMEOUT_MS,
-        maxRetries: 0,
-        context: 'transcription',
-      },
-      () =>
-        audioAi.interactions.create({
-          model: 'gemini-3.5-transcribe',
-          input: [
-            {
-              type: 'audio',
-              data: base64Audio,
-              mime_type: mimeType,
-            },
-            {
-              type: 'text',
-              text: 'Transcribe this voice message accurately. Return only the spoken words.',
-            },
-          ],
-          store: false,
-        }),
-    );
+  const interaction = await runGeminiCall(
+    {
+      operation: 'transcribe_audio',
+      model,
+      timeoutMs: TRANSCRIPTION_TIMEOUT_MS,
+      maxRetries: 0,
+      context: 'transcription',
+    },
+    () =>
+      audioAi.interactions.create({
+        model,
+        input: [
+          {
+            type: 'audio',
+            data: base64Audio,
+            mime_type: mimeType,
+          },
+          {
+            type: 'text',
+            text: 'Transcribe this voice message accurately. Return only the spoken words.',
+          },
+        ],
+        store: false,
+      }),
+  );
 
-    const transcript = (interaction.output_text ?? '').trim();
-    logStageTiming('audio_transcription', Date.now() - startedAt, {
-      model: 'gemini-3.5-transcribe',
-      bytes: audioBuffer.byteLength,
-      hasTranscript: Boolean(transcript),
-    });
-    return transcript;
-  } catch (err) {
-    const classified = classifyGeminiError(err, 'transcription');
-    const elapsedMs = Date.now() - startedAt;
-
-    // Never retry or fall back after a timeout, auth, quota, or unsupported audio error
-    if (
-      classified.kind === 'TIMEOUT' ||
-      classified.kind === 'AUTH' ||
-      classified.kind === 'QUOTA' ||
-      classified.kind === 'AUDIO_UNSUPPORTED' ||
-      elapsedMs > 8_000
-    ) {
-      throw classified;
-    }
-
-    log('warn', 'transcribe_primary_fallback', {
-      kind: classified.kind,
-      elapsedMs,
-      reason: classified.message,
-    });
-
-    const remainingBudgetMs = Math.max(8_000, TRANSCRIPTION_TIMEOUT_MS - elapsedMs);
-    const fallback = await runGeminiCall(
-      {
-        operation: 'transcribe_audio_fallback',
-        model: 'gemini-4-hydrogen',
-        timeoutMs: remainingBudgetMs,
-        maxRetries: 0,
-        context: 'transcription',
-      },
-      () =>
-        ai.interactions.create({
-          model: 'gemini-4-hydrogen',
-          input: [
-            {
-              type: 'audio',
-              data: base64Audio,
-              mime_type: mimeType,
-            },
-            {
-              type: 'text',
-              text: 'Transcribe clearly what the speaker said in this voice message. Return only the spoken words.',
-            },
-          ],
-          generation_config: { thinking_level: 'low' },
-          store: false,
-        }),
-    );
-
-    const transcript = (fallback.output_text ?? '').trim();
-    logStageTiming('audio_transcription', Date.now() - startedAt, {
-      model: 'gemini-4-hydrogen',
-      bytes: audioBuffer.byteLength,
-      fallback: true,
-      hasTranscript: Boolean(transcript),
-    });
-    return transcript;
-  }
+  const transcript = (interaction.output_text ?? '').trim();
+  logStageTiming('audio_transcription', Date.now() - startedAt, {
+    model,
+    bytes: audioBuffer.byteLength,
+    hasTranscript: Boolean(transcript),
+  });
+  return transcript;
 }
 
 export async function synthesizeSpeechWithGemini(
@@ -333,18 +303,19 @@ export async function synthesizeSpeechWithGemini(
 ): Promise<Buffer> {
   const { audioAi } = ensureClients();
   const startedAt = Date.now();
+  const model = 'gemini-3.8-flash-lite-tts';
 
   const interaction = await runGeminiCall(
     {
       operation: 'synthesize_speech',
-      model: 'gemini-3.8-flash-lite-tts',
+      model,
       timeoutMs: TTS_TIMEOUT_MS,
       maxRetries: 0,
       context: 'tts',
     },
     () =>
       audioAi.interactions.create({
-        model: 'gemini-3.8-flash-lite-tts',
+        model,
         input: [
           {
             type: 'text',
@@ -376,14 +347,17 @@ export async function synthesizeSpeechWithGemini(
     throw new GeminiQuotaOrAuthError('Gemini TTS returned no audio output.', 'UPSTREAM');
   }
   logStageTiming('tts_generation', Date.now() - startedAt, {
-    model: 'gemini-3.8-flash-lite-tts',
+    model,
     voice,
     chars: text.length,
   });
   return Buffer.from(base64Audio, 'base64');
 }
 
-export async function runGroundedWebResearch(query: string): Promise<{
+export async function runGroundedWebResearch(
+  query: string,
+  model: string = resolveGeminiChatModel(process.env.GEMINI_CHAT_MODEL),
+): Promise<{
   summary: string;
   sources: Array<{ title?: string; url: string }>;
 }> {
@@ -393,16 +367,16 @@ export async function runGroundedWebResearch(query: string): Promise<{
   const interaction = await runGeminiCall(
     {
       operation: 'web_research',
-      model: 'gemini-4-hydrogen',
+      model,
       timeoutMs: WEB_RESEARCH_TIMEOUT_MS,
       maxRetries: 0,
     },
     () =>
       ai.interactions.create({
-        model: 'gemini-4-hydrogen',
+        model,
         input: `Research this query and provide a concise, factual summary in plain text (no Markdown formatting). Include dates where relevant:\n\n${query}`,
         tools: [{ type: 'google_search' }],
-        generation_config: { thinking_level: 'low' },
+        generation_config: resolveGenerationConfigForModel(model),
         store: false,
       }),
   );
@@ -426,6 +400,7 @@ export async function runGroundedWebResearch(query: string): Promise<{
 
   logStageTiming('tool_execution', Date.now() - startedAt, {
     tool: 'web_research',
+    model,
     sourceCount: sources.length,
   });
 
@@ -441,6 +416,7 @@ export type MultimodalAttachment =
   | { kind: 'text_file'; fileName: string; textContent: string };
 
 export interface GenerateJarvisReplyOptions {
+  model?: string;
   systemInstruction: string;
   historyTranscript: Array<{ role: 'user' | 'assistant'; content: string }>;
   userPrompt: string;
@@ -451,12 +427,14 @@ export interface GenerateJarvisReplyOptions {
 
 export async function generateJarvisReply(
   options: GenerateJarvisReplyOptions,
-): Promise<{ text: string; toolsUsed: string[] }> {
+): Promise<{ text: string; toolsUsed: string[]; model: string }> {
   const { ai } = ensureClients();
+  const model = options.model || resolveGeminiChatModel(process.env.GEMINI_CHAT_MODEL);
   const startedAt = Date.now();
   const timeoutMs = options.attachment
     ? GEMINI_MULTIMODAL_TIMEOUT_MS
     : GEMINI_GENERATION_TIMEOUT_MS;
+  const generationConfig = resolveGenerationConfigForModel(model);
 
   const historyBlock =
     options.historyTranscript.length > 0
@@ -506,35 +484,47 @@ export async function generateJarvisReply(
     text: options.userPrompt,
   });
 
+  const initialStartedAt = Date.now();
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let currentInteraction: any = await runGeminiCall(
     {
       operation: 'generate_reply_initial',
-      model: 'gemini-4-hydrogen',
+      model,
       timeoutMs,
       maxRetries: MAX_TRANSIENT_RETRIES,
     },
     () =>
       ai.interactions.create({
-        model: 'gemini-4-hydrogen',
+        model,
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         input: inputBlocks as any,
         system_instruction: fullSystemInstruction,
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         ...(tools.length > 0 ? { tools: tools as any } : {}),
-        generation_config: { thinking_level: 'low' },
+        generation_config: generationConfig,
         store: false,
       }),
   );
 
+  const initialSteps: Array<Record<string, unknown>> = currentInteraction.steps ?? [];
+  const initialHasToolCalls = initialSteps.some((step) => step.type === 'function_call');
+  logStageTiming('gemini_initial_generation', Date.now() - initialStartedAt, {
+    model,
+    hasToolCalls: initialHasToolCalls,
+    toolCountAvailable: tools.length,
+  });
+
   const toolsUsed: string[] = [];
   const accumulatedTurnHistory: Array<Record<string, unknown>> = [
     { type: 'user_input', content: inputBlocks },
-    ...(currentInteraction.steps ?? []),
+    ...initialSteps,
   ];
 
   // Bounded function-calling loop (max 2 tool rounds)
-  if (tools.length > 0) {
+  if (tools.length > 0 && initialHasToolCalls) {
+    let finalGenerationStartedAt = 0;
+    let roundsExecuted = 0;
+
     for (let round = 0; round < MAX_TOOL_ROUNDS; round += 1) {
       const steps: Array<Record<string, unknown>> = currentInteraction.steps ?? [];
       const functionCalls = steps.filter((step) => step.type === 'function_call');
@@ -542,6 +532,7 @@ export async function generateJarvisReply(
         break;
       }
 
+      roundsExecuted = round + 1;
       const toolStageStart = Date.now();
       const resultSteps = await Promise.all(
         functionCalls.map(async (call) => {
@@ -589,38 +580,47 @@ export async function generateJarvisReply(
       );
 
       logStageTiming('tool_execution', Date.now() - toolStageStart, {
-        round: round + 1,
+        round: roundsExecuted,
         toolCount: functionCalls.length,
+        tools: functionCalls.map((c) => String(c.name ?? '')),
       });
 
       accumulatedTurnHistory.push(...resultSteps);
 
+      finalGenerationStartedAt = Date.now();
       currentInteraction = await runGeminiCall(
         {
-          operation: `generate_reply_tool_round_${round + 1}`,
-          model: 'gemini-4-hydrogen',
+          operation: `generate_reply_tool_round_${roundsExecuted}`,
+          model,
           timeoutMs,
           maxRetries: 0,
         },
         () =>
           ai.interactions.create({
-            model: 'gemini-4-hydrogen',
+            model,
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
             input: accumulatedTurnHistory as any,
             system_instruction: fullSystemInstruction,
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
             tools: tools as any,
-            generation_config: { thinking_level: 'low' },
+            generation_config: generationConfig,
             store: false,
           }),
       );
 
       accumulatedTurnHistory.push(...(currentInteraction.steps ?? []));
     }
+
+    if (finalGenerationStartedAt > 0) {
+      logStageTiming('gemini_final_generation', Date.now() - finalGenerationStartedAt, {
+        model,
+        roundsExecuted,
+      });
+    }
   }
 
   logStageTiming('gemini_generation', Date.now() - startedAt, {
-    model: 'gemini-4-hydrogen',
+    model,
     toolsUsedCount: toolsUsed.length,
     toolCountAvailable: tools.length,
   });
@@ -631,5 +631,6 @@ export async function generateJarvisReply(
       finalText ||
       'I finished checking on that, though I do not have anything further to add.',
     toolsUsed,
+    model,
   };
 }

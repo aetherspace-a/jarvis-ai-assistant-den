@@ -259,6 +259,7 @@ export class TelegramApiClient {
   async downloadTelegramFile(
     fileId: string,
     maxBytes: number,
+    stage: 'audio_download' | 'file_download' = 'audio_download',
   ): Promise<{ buffer: Buffer; filePath: string }> {
     const startedAt = Date.now();
     try {
@@ -294,13 +295,14 @@ export class TelegramApiClient {
       if (buffer.byteLength > maxBytes) {
         throw new Error('Downloaded file exceeds maximum allowed size.');
       }
-      logStageTiming('audio_download', Date.now() - startedAt, {
+      logStageTiming(stage, Date.now() - startedAt, {
         bytes: buffer.byteLength,
       });
       return { buffer, filePath: fileInfo.file_path };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       log('error', 'telegram_file_download_failed', {
+        stage,
         durationMs: Date.now() - startedAt,
         error: message,
       });

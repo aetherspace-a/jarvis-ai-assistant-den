@@ -49,6 +49,8 @@ export type PipelineStage =
   | 'audio_download'
   | 'audio_transcription'
   | 'file_download'
+  | 'gemini_initial_generation'
+  | 'gemini_final_generation'
   | 'gemini_generation'
   | 'tool_execution'
   | 'tts_generation'

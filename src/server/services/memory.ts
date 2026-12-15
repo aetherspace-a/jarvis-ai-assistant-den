@@ -161,7 +161,7 @@ const REMINDER_INTENT_PATTERN =
   /\b(remind|reminder|reminders|todo|to-do|task|tasks|schedule|due|tomorrow|later|completed|done|mark)\b/i;
 
 const MEMORY_INTENT_PATTERN =
-  /\b(remember|forget|memory|memories|prefer|preference|favorite|my name|i live|i work|i am|i'm|call me|save this|note that)\b/i;
+  /\b(remember|forget|memory|memories|prefer|preference|favorite|favourite|my name|my job|my wife|my husband|my partner|my dog|my cat|my birthday|i live|i work|i am allergic|i'm allergic|call me|save this|note that)\b/i;
 
 const GMAIL_INTENT_PATTERN = /\b(email|emails|gmail|inbox|mail|draft)\b/i;
 
@@ -179,7 +179,7 @@ export function selectRelevantIntegrationIds(
     return selected;
   }
 
-  if (MEMORY_INTENT_PATTERN.test(trimmed) || trimmed.split(/\s+/).length >= 6) {
+  if (MEMORY_INTENT_PATTERN.test(trimmed)) {
     selected.add('memory');
   }
   if (REMINDER_INTENT_PATTERN.test(trimmed)) {
@@ -230,7 +230,7 @@ export function buildJarvisSystemInstruction(
     '- Sound calm, intelligent, friendly, natural, and composed.',
     '- Write in everyday, conversational English with natural contractions like I\'ll, you\'re, that\'s, and don\'t.',
     '- Be polite without sounding stiff, confident without sounding arrogant, and helpful without over-enthusiasm.',
-    '- Give short, direct answers first. Expand only when the question actually calls for detail.',
+    '- Give short, direct answers first. Keep simple replies to 1 to 3 short sentences unless the user asks for detail.',
     '- Skip filler introductions and repetitive sign-offs.',
     '- Do not repeatedly address the user by name in every message.',
     '- Never say "Certainly!", "Of course!", "Understood!", "Noted!", "Great question!", or "As an AI".',

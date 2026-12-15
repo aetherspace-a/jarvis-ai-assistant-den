@@ -5,7 +5,7 @@ A Telegram-first personal AI assistant powered by the Google Gemini API and pers
 ## Key Features
 
 - **Telegram-First Voice & Text Assistant**: Processes incoming Telegram text, voice messages (`.oga`/`.ogg`, `.mp3`, `.wav`), images, and documents via webhooks.
-- **Spoken Voice Replies**: Transcribes incoming audio with Gemini (`gemini-3.5-transcribe` with multimodal fallback) and synthesizes natural spoken responses (`gemini-3.8-flash-lite-tts`), automatically transcoding WAV to Telegram-native OGG/Opus (`sendVoice`) when `ffmpeg` is available or falling back cleanly to `sendAudio`.
+- **Spoken Voice Replies**: Transcribes incoming audio with Gemini (`gemini-3.5-transcribe`) and synthesizes natural spoken responses (`gemini-3.8-flash-lite-tts` with `Kore` voice), automatically transcoding WAV to Telegram-native OGG/Opus (`sendVoice`) when `ffmpeg` is available or falling back cleanly to `sendAudio`.
 - **Persistent Memory & History**: Stores user preferences, conversation history, long-term memories, reminders, and integration audit tasks in Supabase PostgreSQL.
 - **Security Hardening**:
   - Timing-safe `X-Telegram-Bot-Api-Secret-Token` webhook verification.
@@ -68,6 +68,10 @@ Required variables:
 - `SUPABASE_URL`
 - `SUPABASE_SERVICE_ROLE_KEY`
 - `APP_URL` (your public HTTPS URL in production)
+
+Optional tuning variables:
+- `GEMINI_CHAT_MODEL=gemini-3.8-flash` (primary conversation and tool-routing model)
+- `JARVIS_TTS_VOICE=Kore` (default spoken voice)
 
 ### 4. Local Development
 

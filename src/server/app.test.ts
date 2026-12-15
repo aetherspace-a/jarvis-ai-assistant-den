@@ -11,6 +11,7 @@ function makeTestConfig(): AppConfig {
     port: 0,
     appUrl: 'https://example.vercel.app',
     geminiApiKey: 'test-gemini-key',
+    geminiChatModel: 'gemini-3.8-flash',
     telegramBotToken: '123456:test-telegram-token',
     telegramWebhookSecret: 'super-secret-webhook-token',
     allowedTelegramUserIds: [424242],

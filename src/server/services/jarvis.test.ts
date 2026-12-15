@@ -13,6 +13,7 @@ function makeTestConfig(): AppConfig {
     port: 0,
     appUrl: 'https://example.vercel.app',
     geminiApiKey: 'test-gemini-key',
+    geminiChatModel: 'gemini-3.8-flash',
     telegramBotToken: '123456:test-telegram-token',
     telegramWebhookSecret: 'secret',
     allowedTelegramUserIds: [42],
@@ -88,6 +89,7 @@ test('normal text chat retrieves memories and sends single plain-text reply', as
   const fakeTg = makeFakeTelegram();
   let receivedSystemInstruction = '';
   let receivedToolsCount = -1;
+  let receivedModel = '';
 
   const input: ValidatedTelegramInput = {
     updateId: 1001,
@@ -104,6 +106,7 @@ test('normal text chat retrieves memories and sends single plain-text reply', as
     storage,
     telegram: fakeTg.client,
     generateReply: async (opts) => {
+      receivedModel = opts.model ?? '';
       receivedSystemInstruction = opts.systemInstruction;
       receivedToolsCount = opts.integrations.reduce((sum, i) => sum + i.tools.length, 0);
       return { text: 'You prefer black coffee.', toolsUsed: [] };
@@ -111,12 +114,14 @@ test('normal text chat retrieves memories and sends single plain-text reply', as
   });
 
   assert.equal(result.action, 'text_reply_sent');
+  assert.equal(receivedModel, 'gemini-3.8-flash');
   assert.ok(receivedSystemInstruction.includes('Prefers black coffee.'));
   assert.equal(receivedToolsCount, 2);
   assert.equal(fakeTg.sentTexts.length, 1);
   assert.equal(fakeTg.sentTexts[0].text, 'You prefer black coffee.');
 
   let smalltalkToolsCount = -1;
+  let smalltalkModel = '';
   await processAuthorizedTelegramMessage(
     {
       updateId: 10011,
@@ -133,22 +138,25 @@ test('normal text chat retrieves memories and sends single plain-text reply', as
       storage,
       telegram: fakeTg.client,
       generateReply: async (opts) => {
+        smalltalkModel = opts.model ?? '';
         smalltalkToolsCount = opts.integrations.reduce((sum, i) => sum + i.tools.length, 0);
         return { text: "Doing well. What's on your mind?", toolsUsed: [] };
       },
     },
   );
+  assert.equal(smalltalkModel, 'gemini-3.8-flash');
   assert.equal(smalltalkToolsCount, 0);
 
   const savedHistory = await storage.getRecentMessages(42, 10);
   assert.equal(savedHistory.length, 4);
 });
 
-test('voice message delivers text first and uses Kore voice without duplicate text answers', async () => {
+test('voice message delivers text first and uses gemini-3.8-flash + Kore voice without duplicate text answers', async () => {
   const storage = createInMemoryStorageForTests();
   const fakeTg = makeFakeTelegram();
   const events: string[] = [];
   let ttsVoiceUsed = '';
+  let voiceReplyModel = '';
 
   const input: ValidatedTelegramInput = {
     updateId: 1002,
@@ -175,10 +183,13 @@ test('voice message delivers text first and uses Kore voice without duplicate te
       },
     },
     transcribeAudio: async () => 'Give me a quick update.',
-    generateReply: async () => ({
-      text: "Everything's on track for today.",
-      toolsUsed: [],
-    }),
+    generateReply: async (opts) => {
+      voiceReplyModel = opts.model ?? '';
+      return {
+        text: "Everything's on track for today.",
+        toolsUsed: [],
+      };
+    },
     synthesizeSpeech: async (_text, voice) => {
       events.push('synthesizeSpeech');
       ttsVoiceUsed = voice;
@@ -194,10 +205,70 @@ test('voice message delivers text first and uses Kore voice without duplicate te
   });
 
   assert.equal(result.action, 'voice_reply_sent');
+  assert.equal(voiceReplyModel, 'gemini-3.8-flash');
   assert.equal(ttsVoiceUsed, 'Kore');
   assert.equal(fakeTg.sentTexts.length, 1);
   assert.equal(fakeTg.sentVoices.length, 1);
   assert.deepEqual(events, ['sendTextMessage', 'synthesizeSpeech', 'sendVoiceOrAudio']);
+});
+
+test('function calling for memory and reminders executes and persists properly', async () => {
+  const storage = createInMemoryStorageForTests();
+  const fakeTg = makeFakeTelegram();
+
+  const result = await processAuthorizedTelegramMessage(
+    {
+      updateId: 1008,
+      messageId: 17,
+      chatId: 42,
+      chatType: 'private',
+      userId: 42,
+      modality: 'text',
+      text: 'Remember I prefer green tea and remind me to order tea leaves.',
+    },
+    makeTestConfig(),
+    {
+      storage,
+      telegram: fakeTg.client,
+      generateReply: async (opts) => {
+        const memIntegration = opts.integrations.find((i) => i.id === 'memory');
+        const remIntegration = opts.integrations.find((i) => i.id === 'reminders');
+        assert.ok(memIntegration, 'memory integration should be attached');
+        assert.ok(remIntegration, 'reminders integration should be attached');
+
+        const memRes = await memIntegration.execute(
+          'save_memory',
+          {
+            memoryKey: 'tea_preference',
+            category: 'preference',
+            content: 'Prefers green tea.',
+            importance: 4,
+          },
+          opts.integrationContext,
+        );
+        const remRes = await remIntegration.execute(
+          'create_reminder',
+          { title: 'Order tea leaves' },
+          opts.integrationContext,
+        );
+        assert.equal(memRes.ok, true);
+        assert.equal(remRes.ok, true);
+
+        return {
+          text: "I've noted that you prefer green tea and added a reminder to order tea leaves.",
+          toolsUsed: ['save_memory', 'create_reminder'],
+        };
+      },
+    },
+  );
+
+  assert.equal(result.action, 'text_reply_sent');
+  const memories = await storage.listMemories(42);
+  const reminders = await storage.listReminders(42, 'pending');
+  assert.equal(memories.length, 1);
+  assert.equal(memories[0].memoryKey, 'tea_preference');
+  assert.equal(reminders.length, 1);
+  assert.equal(reminders[0].title, 'Order tea leaves');
 });
 
 test('TTS failure delivers text response cleanly without duplicate messages', async () => {
