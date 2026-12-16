@@ -138,10 +138,10 @@ const SYNTHETIC_HISTORY_TRANSCRIPT: Array<{
   { role: 'user', content: 'Morning JARVIS, how is the schedule looking?' },
   {
     role: 'assistant',
-    content: "Good morning. You don't have any pending reminders right now.",
+    content: "Good morning, Sir. You don't have any pending reminders right now.",
   },
   { role: 'user', content: 'Nice, keep it simple today.' },
-  { role: 'assistant', content: "Sounds good. Let me know whenever you need a hand." },
+  { role: 'assistant', content: 'Understood, Sir. Let me know whenever you need a hand.' },
 ];
 
 async function executeSingleDiagnosticTest(
@@ -345,7 +345,7 @@ export async function runGeminiLatencyDiagnostics(
     '',
     'Recent conversation history (oldest to newest):',
     ...SYNTHETIC_HISTORY_TRANSCRIPT.map(
-      (turn) => `${turn.role === 'assistant' ? 'JARVIS' : 'User'}: ${turn.content}`,
+      (turn) => `${turn.role === 'assistant' ? 'JARVIS' : 'Sir'}: ${turn.content}`,
     ),
   ].join('\n');
 

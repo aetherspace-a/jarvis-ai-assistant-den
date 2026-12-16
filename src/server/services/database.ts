@@ -13,6 +13,13 @@ import type {
   VoiceMode,
 } from '../types.ts';
 import { log } from '../utils/logger.ts';
+import {
+  detectSecretInMemory,
+  normalizeMemoryCategory,
+  normalizeMemoryKey,
+  normalizeProjectKey,
+  searchUserMemories,
+} from './memory.ts';
 
 export interface UpsertUserInput {
   telegramUserId: number;
@@ -33,8 +40,15 @@ export interface UpsertMemoryInput {
   telegramUserId: number;
   category: MemoryCategory;
   memoryKey: string;
+  projectKey?: string | null;
   content: string;
   importance?: number;
+}
+
+export interface MemoryListOptions {
+  limit?: number;
+  category?: MemoryCategory;
+  projectKey?: string | null;
 }
 
 export interface CreateReminderInput {
@@ -52,7 +66,16 @@ export interface StorageRepository {
   getRecentMessages(telegramUserId: number, limit: number): Promise<ConversationMessage[]>;
   clearConversationHistory(telegramUserId: number): Promise<number>;
   upsertMemory(input: UpsertMemoryInput): Promise<UserMemory>;
-  listMemories(telegramUserId: number, limit?: number): Promise<UserMemory[]>;
+  getMemory(telegramUserId: number, memoryKey: string): Promise<UserMemory | null>;
+  listMemories(
+    telegramUserId: number,
+    limitOrOptions?: number | MemoryListOptions,
+  ): Promise<UserMemory[]>;
+  searchMemories(
+    telegramUserId: number,
+    query: string,
+    options?: MemoryListOptions,
+  ): Promise<UserMemory[]>;
   deleteMemory(telegramUserId: number, memoryKey: string): Promise<boolean>;
   createReminder(input: CreateReminderInput): Promise<ReminderRecord>;
   listReminders(telegramUserId: number, status?: 'pending' | 'completed' | 'all'): Promise<ReminderRecord[]>;
@@ -65,6 +88,38 @@ export interface StorageRepository {
     status: 'queued' | 'completed' | 'failed',
     result?: Record<string, unknown>,
   ): Promise<void>;
+}
+
+function assertValidTelegramUserId(telegramUserId: number, operation: string): void {
+  if (!Number.isSafeInteger(telegramUserId) || telegramUserId <= 0) {
+    throw new Error(`Invalid telegramUserId for ${operation}.`);
+  }
+}
+
+function validateAndNormalizeMemoryInput(input: UpsertMemoryInput): {
+  category: MemoryCategory;
+  memoryKey: string;
+  projectKey: string | null;
+  content: string;
+  importance: number;
+} {
+  assertValidTelegramUserId(input.telegramUserId, 'memory_upsert');
+  const memoryKey = normalizeMemoryKey(input.memoryKey);
+  const category = normalizeMemoryCategory(input.category);
+  const projectKey = normalizeProjectKey(input.projectKey);
+  const content = String(input.content ?? '').trim().slice(0, 1000);
+  if (!content) {
+    throw new Error('Memory content cannot be empty.');
+  }
+  const secretCheck = detectSecretInMemory(memoryKey, content);
+  if (secretCheck.hasSecret) {
+    throw new Error(secretCheck.reason ?? 'Sensitive credentials cannot be stored in memory.');
+  }
+  const rawImportance = Number(input.importance ?? 3);
+  const importance = Number.isFinite(rawImportance)
+    ? Math.min(5, Math.max(1, Math.round(rawImportance)))
+    : 3;
+  return { category, memoryKey, projectKey, content, importance };
 }
 
 class InMemoryStorageRepository implements StorageRepository {
@@ -157,16 +212,18 @@ class InMemoryStorageRepository implements StorageRepository {
   }
 
   async upsertMemory(input: UpsertMemoryInput): Promise<UserMemory> {
-    const compositeKey = `${input.telegramUserId}:${input.memoryKey.toLowerCase()}`;
+    const clean = validateAndNormalizeMemoryInput(input);
+    const compositeKey = `${input.telegramUserId}:${clean.memoryKey}`;
     const existing = this.memories.get(compositeKey);
     const now = new Date().toISOString();
     const record: UserMemory = {
       id: existing?.id ?? crypto.randomUUID(),
       telegramUserId: input.telegramUserId,
-      category: input.category,
-      memoryKey: input.memoryKey.toLowerCase(),
-      content: input.content,
-      importance: Math.min(5, Math.max(1, input.importance ?? 3)),
+      category: clean.category,
+      memoryKey: clean.memoryKey,
+      projectKey: clean.projectKey,
+      content: clean.content,
+      importance: clean.importance,
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
     };
@@ -174,15 +231,46 @@ class InMemoryStorageRepository implements StorageRepository {
     return record;
   }
 
-  async listMemories(telegramUserId: number, limit: number = 25): Promise<UserMemory[]> {
+  async getMemory(telegramUserId: number, memoryKey: string): Promise<UserMemory | null> {
+    assertValidTelegramUserId(telegramUserId, 'memory_get');
+    const cleanKey = normalizeMemoryKey(memoryKey);
+    return this.memories.get(`${telegramUserId}:${cleanKey}`) ?? null;
+  }
+
+  async listMemories(
+    telegramUserId: number,
+    limitOrOptions: number | MemoryListOptions = 25,
+  ): Promise<UserMemory[]> {
+    assertValidTelegramUserId(telegramUserId, 'memory_list');
+    const opts: MemoryListOptions =
+      typeof limitOrOptions === 'number' ? { limit: limitOrOptions } : limitOrOptions;
+    const limit = Math.max(1, opts.limit ?? 25);
+    const projectFilter = normalizeProjectKey(opts.projectKey);
+
     return Array.from(this.memories.values())
       .filter((m) => m.telegramUserId === telegramUserId)
+      .filter((m) => !opts.category || m.category === opts.category)
+      .filter((m) => !projectFilter || m.projectKey === projectFilter)
       .sort((a, b) => b.importance - a.importance || b.updatedAt.localeCompare(a.updatedAt))
       .slice(0, limit);
   }
 
+  async searchMemories(
+    telegramUserId: number,
+    query: string,
+    options: MemoryListOptions = {},
+  ): Promise<UserMemory[]> {
+    const all = await this.listMemories(telegramUserId, {
+      limit: 100,
+      category: options.category,
+      projectKey: options.projectKey,
+    });
+    return searchUserMemories(all, query, options.limit ?? 15);
+  }
+
   async deleteMemory(telegramUserId: number, memoryKey: string): Promise<boolean> {
-    const compositeKey = `${telegramUserId}:${memoryKey.toLowerCase()}`;
+    assertValidTelegramUserId(telegramUserId, 'memory_delete');
+    const compositeKey = `${telegramUserId}:${normalizeMemoryKey(memoryKey)}`;
     return this.memories.delete(compositeKey);
   }
 
@@ -239,8 +327,14 @@ const USER_COLUMNS =
 const MESSAGE_COLUMNS =
   'id, telegram_user_id, chat_id, role, input_type, content, metadata, created_at';
 const MEMORY_COLUMNS =
+  'id, telegram_user_id, category, memory_key, project_key, content, importance, created_at, updated_at';
+const LEGACY_MEMORY_COLUMNS =
   'id, telegram_user_id, category, memory_key, content, importance, created_at, updated_at';
 const REMINDER_COLUMNS = 'id, telegram_user_id, chat_id, title, due_at, status, created_at';
+
+function isMissingProjectKeyColumnError(message: string | undefined): boolean {
+  return Boolean(message && /project_key/i.test(message) && /does not exist|schema cache/i.test(message));
+}
 
 export class SupabaseStorageRepository implements StorageRepository {
   readonly mode = 'supabase' as const;
@@ -411,41 +505,127 @@ export class SupabaseStorageRepository implements StorageRepository {
   }
 
   async upsertMemory(input: UpsertMemoryInput): Promise<UserMemory> {
-    const cleanKey = input.memoryKey.trim().toLowerCase().slice(0, 100);
+    const clean = validateAndNormalizeMemoryInput(input);
+    const now = new Date().toISOString();
+    const fullPayload = {
+      telegram_user_id: input.telegramUserId,
+      category: clean.category,
+      memory_key: clean.memoryKey,
+      project_key: clean.projectKey,
+      content: clean.content,
+      importance: clean.importance,
+      updated_at: now,
+    };
+
     const { data, error } = await this.client
       .from('user_memories')
-      .upsert(
-        {
-          telegram_user_id: input.telegramUserId,
-          category: input.category,
-          memory_key: cleanKey,
-          content: input.content.trim().slice(0, 1000),
-          importance: Math.min(5, Math.max(1, input.importance ?? 3)),
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: 'telegram_user_id,memory_key' },
-      )
+      .upsert(fullPayload, { onConflict: 'telegram_user_id,memory_key' })
       .select(MEMORY_COLUMNS)
       .single();
+
+    if (error && isMissingProjectKeyColumnError(error.message)) {
+      log('warn', 'supabase_user_memories_legacy_schema_fallback', {
+        operation: 'memory_upsert',
+      });
+      const { project_key: _ignored, ...legacyPayload } = fullPayload;
+      const legacyRes = await this.client
+        .from('user_memories')
+        .upsert(legacyPayload, { onConflict: 'telegram_user_id,memory_key' })
+        .select(LEGACY_MEMORY_COLUMNS)
+        .single();
+      if (legacyRes.error || !legacyRes.data) {
+        this.fail('memory_upsert', legacyRes.error?.message ?? 'no data returned', {
+          telegramUserId: input.telegramUserId,
+          memoryKey: clean.memoryKey,
+        });
+      }
+      return mapMemoryRow(legacyRes.data);
+    }
 
     if (error || !data) {
       this.fail('memory_upsert', error?.message ?? 'no data returned', {
         telegramUserId: input.telegramUserId,
-        memoryKey: cleanKey,
+        memoryKey: clean.memoryKey,
       });
     }
 
     return mapMemoryRow(data);
   }
 
-  async listMemories(telegramUserId: number, limit: number = 25): Promise<UserMemory[]> {
+  async getMemory(telegramUserId: number, memoryKey: string): Promise<UserMemory | null> {
+    assertValidTelegramUserId(telegramUserId, 'memory_get');
+    const cleanKey = normalizeMemoryKey(memoryKey);
     const { data, error } = await this.client
       .from('user_memories')
       .select(MEMORY_COLUMNS)
       .eq('telegram_user_id', telegramUserId)
+      .eq('memory_key', cleanKey)
+      .maybeSingle();
+
+    if (error && isMissingProjectKeyColumnError(error.message)) {
+      const legacyRes = await this.client
+        .from('user_memories')
+        .select(LEGACY_MEMORY_COLUMNS)
+        .eq('telegram_user_id', telegramUserId)
+        .eq('memory_key', cleanKey)
+        .maybeSingle();
+      if (legacyRes.error) {
+        this.fail('memory_get', legacyRes.error.message, { telegramUserId, memoryKey: cleanKey });
+      }
+      return legacyRes.data ? mapMemoryRow(legacyRes.data) : null;
+    }
+
+    if (error) {
+      this.fail('memory_get', error.message, { telegramUserId, memoryKey: cleanKey });
+    }
+    return data ? mapMemoryRow(data) : null;
+  }
+
+  async listMemories(
+    telegramUserId: number,
+    limitOrOptions: number | MemoryListOptions = 25,
+  ): Promise<UserMemory[]> {
+    assertValidTelegramUserId(telegramUserId, 'memory_list');
+    const opts: MemoryListOptions =
+      typeof limitOrOptions === 'number' ? { limit: limitOrOptions } : limitOrOptions;
+    const limit = Math.max(1, opts.limit ?? 25);
+    const projectFilter = normalizeProjectKey(opts.projectKey);
+
+    let query = this.client
+      .from('user_memories')
+      .select(MEMORY_COLUMNS)
+      .eq('telegram_user_id', telegramUserId);
+
+    if (opts.category) {
+      query = query.eq('category', opts.category);
+    }
+    if (projectFilter) {
+      query = query.eq('project_key', projectFilter);
+    }
+
+    const { data, error } = await query
       .order('importance', { ascending: false })
       .order('updated_at', { ascending: false })
       .limit(limit);
+
+    if (error && isMissingProjectKeyColumnError(error.message)) {
+      log('warn', 'supabase_user_memories_legacy_schema_fallback', {
+        operation: 'memory_list',
+      });
+      const legacyRes = await this.client
+        .from('user_memories')
+        .select(LEGACY_MEMORY_COLUMNS)
+        .eq('telegram_user_id', telegramUserId)
+        .order('importance', { ascending: false })
+        .order('updated_at', { ascending: false })
+        .limit(limit);
+      if (legacyRes.error) {
+        this.fail('memory_list', legacyRes.error.message, { telegramUserId });
+      }
+      return (legacyRes.data ?? [])
+        .map(mapMemoryRow)
+        .filter((m) => !opts.category || m.category === opts.category);
+    }
 
     if (error) {
       this.fail('memory_list', error.message, { telegramUserId });
@@ -454,16 +634,31 @@ export class SupabaseStorageRepository implements StorageRepository {
     return (data ?? []).map(mapMemoryRow);
   }
 
+  async searchMemories(
+    telegramUserId: number,
+    query: string,
+    options: MemoryListOptions = {},
+  ): Promise<UserMemory[]> {
+    const memories = await this.listMemories(telegramUserId, {
+      limit: 100,
+      category: options.category,
+      projectKey: options.projectKey,
+    });
+    return searchUserMemories(memories, query, options.limit ?? 15);
+  }
+
   async deleteMemory(telegramUserId: number, memoryKey: string): Promise<boolean> {
+    assertValidTelegramUserId(telegramUserId, 'memory_delete');
+    const cleanKey = normalizeMemoryKey(memoryKey);
     const { data, error } = await this.client
       .from('user_memories')
       .delete()
       .eq('telegram_user_id', telegramUserId)
-      .eq('memory_key', memoryKey.trim().toLowerCase())
+      .eq('memory_key', cleanKey)
       .select('id');
 
     if (error) {
-      this.fail('memory_delete', error.message, { telegramUserId, memoryKey });
+      this.fail('memory_delete', error.message, { telegramUserId, memoryKey: cleanKey });
     }
     return (data?.length ?? 0) > 0;
   }
@@ -600,8 +795,9 @@ function mapMemoryRow(row: Record<string, unknown>): UserMemory {
   return {
     id: String(row.id),
     telegramUserId: Number(row.telegram_user_id),
-    category: row.category as MemoryCategory,
+    category: normalizeMemoryCategory(row.category),
     memoryKey: String(row.memory_key),
+    projectKey: (row.project_key as string | null | undefined) ?? null,
     content: String(row.content),
     importance: Number(row.importance ?? 3),
     createdAt: String(row.created_at),

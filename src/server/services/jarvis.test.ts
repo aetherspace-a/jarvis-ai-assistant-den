@@ -25,6 +25,7 @@ function makeTestConfig(): AppConfig {
     setupAdminToken: '',
     maxUploadBytes: 15 * 1024 * 1024,
     historyWindowSize: 12,
+    timezone: 'Asia/Manila',
   };
 }
 
@@ -116,7 +117,10 @@ test('normal text chat retrieves memories and sends single plain-text reply', as
   assert.equal(result.action, 'text_reply_sent');
   assert.equal(receivedModel, 'gemini-3.5-flash-lite');
   assert.ok(receivedSystemInstruction.includes('Prefers black coffee.'));
-  assert.equal(receivedToolsCount, 2);
+  assert.ok(receivedSystemInstruction.includes('Asia/Manila'));
+  assert.ok(receivedSystemInstruction.includes('"Sir"'));
+  assert.equal(receivedSystemInstruction.includes('Deniel'), false);
+  assert.equal(receivedToolsCount, 4);
   assert.equal(fakeTg.sentTexts.length, 1);
   assert.equal(fakeTg.sentTexts[0].text, 'You prefer black coffee.');
 
@@ -405,4 +409,231 @@ test('Supabase errors notify user clearly instead of silently falling back', asy
 
   assert.equal(res.action, 'supabase_error');
   assert.ok(fakeTg.sentTexts[0].text.includes('trouble accessing stored memory'));
+  assert.ok(fakeTg.sentTexts[0].text.includes('Sir'));
+});
+
+test('/start greeting addresses user as Sir, never uses first name, and respects voice/text personality', async () => {
+  const storage = createInMemoryStorageForTests();
+  const fakeTg = makeFakeTelegram();
+
+  const startResult = await processAuthorizedTelegramMessage(
+    {
+      updateId: 1009,
+      messageId: 18,
+      chatId: 42,
+      chatType: 'private',
+      userId: 42,
+      firstName: 'Deniel',
+      username: 'deniel',
+      modality: 'text',
+      text: '/start',
+    },
+    makeTestConfig(),
+    {
+      storage,
+      telegram: fakeTg.client,
+    },
+  );
+
+  assert.equal(startResult.action, 'command_start');
+  assert.equal(fakeTg.sentTexts.length, 1);
+  const greeting = fakeTg.sentTexts[0].text;
+  assert.match(greeting, /^Good (morning|afternoon|evening), Sir\. I am JARVIS, at your service\./);
+  assert.equal(greeting.includes('Deniel'), false);
+  assert.equal(greeting.includes('deniel'), false);
+
+  let capturedVoiceInstruction = '';
+  const voiceResult = await processAuthorizedTelegramMessage(
+    {
+      updateId: 1010,
+      messageId: 19,
+      chatId: 42,
+      chatType: 'private',
+      userId: 42,
+      firstName: 'Deniel',
+      modality: 'voice',
+      fileId: 'voice-personality-check',
+      mimeType: 'audio/ogg',
+    },
+    makeTestConfig(),
+    {
+      storage,
+      telegram: fakeTg.client,
+      transcribeAudio: async () => 'What time is it?',
+      generateReply: async (opts) => {
+        capturedVoiceInstruction = opts.systemInstruction;
+        return { text: 'It is 10:15 AM in Manila, Sir.', toolsUsed: [] };
+      },
+      synthesizeSpeech: async () => Buffer.from('fake-wav'),
+      convertWavToVoice: async () => ({
+        buffer: Buffer.from('fake-opus'),
+        filename: 'reply.ogg',
+        mimeType: 'audio/ogg',
+        method: 'sendVoice',
+        durationSeconds: 2,
+      }),
+    },
+  );
+
+  assert.equal(voiceResult.action, 'voice_reply_sent');
+  assert.ok(capturedVoiceInstruction.includes('spoken aloud'));
+  assert.ok(capturedVoiceInstruction.includes('"Sir"'));
+  assert.ok(capturedVoiceInstruction.includes('Asia/Manila'));
+  assert.equal(capturedVoiceInstruction.includes('Deniel'), false);
+});
+
+test('Module 2 memory tools & /memory commands handle project save, search, update, conflict, secret rejection, and delete', async () => {
+  const storage = createInMemoryStorageForTests();
+  const fakeTg = makeFakeTelegram();
+
+  // 1. Natural conversation saving, duplicate prevention, conflict detection, update, search, secret rejection, and delete
+  await processAuthorizedTelegramMessage(
+    {
+      updateId: 2001,
+      messageId: 30,
+      chatId: 42,
+      chatType: 'private',
+      userId: 42,
+      modality: 'text',
+      text: 'Remember this for DMW and update my preferred settings.',
+    },
+    makeTestConfig(),
+    {
+      storage,
+      telegram: fakeTg.client,
+      generateReply: async (opts) => {
+        const mem = opts.integrations.find((i) => i.id === 'memory');
+        assert.ok(mem, 'memory integration must be attached');
+
+        // Save project memory
+        const saveRes = await mem.execute(
+          'save_memory',
+          {
+            memoryKey: 'dmw_deadline',
+            category: 'project',
+            projectKey: 'dmw',
+            content: 'DMW machine proposal due December 22, 2026.',
+            importance: 5,
+          },
+          opts.integrationContext,
+        );
+        assert.equal(saveRes.ok, true);
+
+        // Reject secret credential
+        const secretRes = await mem.execute(
+          'save_memory',
+          {
+            memoryKey: 'gmail_pass',
+            category: 'general',
+            content: 'My password is MyUltraSecretPassword!',
+          },
+          opts.integrationContext,
+        );
+        assert.equal(secretRes.ok, false);
+        assert.equal(secretRes.rejectedReason, 'secret_detected');
+
+        // Prevent exact duplicate under another key
+        const dupRes = await mem.execute(
+          'save_memory',
+          {
+            memoryKey: 'dmw_deadline_dup',
+            category: 'project',
+            projectKey: 'dmw',
+            content: 'DMW machine proposal due December 22, 2026.',
+          },
+          opts.integrationContext,
+        );
+        assert.equal(dupRes.ok, true);
+        assert.equal(dupRes.duplicatePrevented, true);
+
+        // Detect conflict on same key without confirmOverwrite
+        const conflictRes = await mem.execute(
+          'save_memory',
+          {
+            memoryKey: 'dmw_deadline',
+            category: 'project',
+            projectKey: 'dmw',
+            content: 'DMW machine proposal moved to December 30, 2026.',
+          },
+          opts.integrationContext,
+        );
+        assert.equal(conflictRes.ok, false);
+        assert.equal(conflictRes.conflictDetected, true);
+        assert.equal(conflictRes.needsClarification, true);
+
+        // Explicit update_memory succeeds
+        const updateRes = await mem.execute(
+          'update_memory',
+          {
+            memoryKey: 'dmw_deadline',
+            content: 'DMW machine proposal moved to December 30, 2026.',
+          },
+          opts.integrationContext,
+        );
+        assert.equal(updateRes.ok, true);
+        assert.equal(updateRes.updated, true);
+
+        // Search memories
+        const searchRes = await mem.execute(
+          'search_memories',
+          { query: 'DMW', projectKey: 'dmw' },
+          opts.integrationContext,
+        );
+        assert.equal(searchRes.ok, true);
+        assert.equal(searchRes.count, 1);
+
+        return { text: 'Updated DMW deadline to December 30, 2026, Sir.', toolsUsed: ['save_memory', 'update_memory'] };
+      },
+    },
+  );
+
+  // 2. Telegram /memory search, show, and delete commands
+  const searchCmd = await processAuthorizedTelegramMessage(
+    {
+      updateId: 2002,
+      messageId: 31,
+      chatId: 42,
+      chatType: 'private',
+      userId: 42,
+      modality: 'text',
+      text: '/memory search DMW',
+    },
+    makeTestConfig(),
+    { storage, telegram: fakeTg.client },
+  );
+  assert.equal(searchCmd.action, 'command_memory_search');
+  assert.ok(fakeTg.sentTexts.at(-1)?.text.includes('December 30, 2026'));
+
+  const showCmd = await processAuthorizedTelegramMessage(
+    {
+      updateId: 2003,
+      messageId: 32,
+      chatId: 42,
+      chatType: 'private',
+      userId: 42,
+      modality: 'text',
+      text: '/memory show dmw_deadline',
+    },
+    makeTestConfig(),
+    { storage, telegram: fakeTg.client },
+  );
+  assert.equal(showCmd.action, 'command_memory_show');
+  assert.ok(fakeTg.sentTexts.at(-1)?.text.includes('Project: dmw'));
+
+  const deleteCmd = await processAuthorizedTelegramMessage(
+    {
+      updateId: 2004,
+      messageId: 33,
+      chatId: 42,
+      chatType: 'private',
+      userId: 42,
+      modality: 'text',
+      text: '/memory delete dmw_deadline',
+    },
+    makeTestConfig(),
+    { storage, telegram: fakeTg.client },
+  );
+  assert.equal(deleteCmd.action, 'command_memory_delete');
+  assert.ok(fakeTg.sentTexts.at(-1)?.text.includes('Deleted memory "dmw_deadline", Sir.'));
+  assert.equal(await storage.getMemory(42, 'dmw_deadline'), null);
 });

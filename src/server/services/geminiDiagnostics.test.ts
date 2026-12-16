@@ -223,9 +223,11 @@ test('runGeminiModelComparisonDiagnostics compares gemini-3.8-flash against gemi
     );
   }
 
-  // Memory (2) + Reminder (3) tools = 5 tools on probe 3 for each model
+  // Memory (4) + Reminder (3) tools = 7 tools on probe 3 for each model
   assert.deepEqual(seenCalls[2].toolNames, [
     'save_memory',
+    'update_memory',
+    'search_memories',
     'forget_memory',
     'create_reminder',
     'list_reminders',
@@ -233,6 +235,8 @@ test('runGeminiModelComparisonDiagnostics compares gemini-3.8-flash against gemi
   ]);
   assert.deepEqual(seenCalls[5].toolNames, [
     'save_memory',
+    'update_memory',
+    'search_memories',
     'forget_memory',
     'create_reminder',
     'list_reminders',

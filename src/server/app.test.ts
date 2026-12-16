@@ -23,6 +23,7 @@ function makeTestConfig(): AppConfig {
     setupAdminToken: '',
     maxUploadBytes: 15 * 1024 * 1024,
     historyWindowSize: 12,
+    timezone: 'Asia/Manila',
   };
 }
 

@@ -10,6 +10,8 @@ export type MemoryCategory =
   | 'project'
   | 'schedule'
   | 'contact'
+  | 'decision'
+  | 'important_date'
   | 'general';
 
 export interface JarvisUser {
@@ -38,6 +40,7 @@ export interface UserMemory {
   telegramUserId: number;
   category: MemoryCategory;
   memoryKey: string;
+  projectKey?: string | null;
   content: string;
   importance: number;
   createdAt: string;

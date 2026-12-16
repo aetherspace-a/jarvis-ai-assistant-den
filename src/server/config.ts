@@ -25,6 +25,7 @@ export interface AppConfig {
   setupAdminToken: string;
   maxUploadBytes: number;
   historyWindowSize: number;
+  timezone: string;
 }
 
 export function parseAllowedUserIds(raw: string | undefined): number[] {
@@ -55,10 +56,24 @@ function resolveVoice(raw: string | undefined): TtsVoiceName {
 }
 
 export const DEFAULT_GEMINI_CHAT_MODEL = 'gemini-3.5-flash-lite';
+export const DEFAULT_TIMEZONE = 'Asia/Manila';
 
 export function resolveGeminiChatModel(raw: string | undefined): string {
   const trimmed = (raw ?? '').trim();
   return trimmed || DEFAULT_GEMINI_CHAT_MODEL;
+}
+
+export function resolveTimezone(raw: string | undefined): string {
+  const candidate = (raw ?? '').trim();
+  if (!candidate) {
+    return DEFAULT_TIMEZONE;
+  }
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: candidate });
+    return candidate;
+  } catch {
+    return DEFAULT_TIMEZONE;
+  }
 }
 
 export function getConfig(): AppConfig {
@@ -79,5 +94,6 @@ export function getConfig(): AppConfig {
     setupAdminToken: (process.env.SETUP_ADMIN_TOKEN ?? '').trim(),
     maxUploadBytes: 15 * 1024 * 1024, // 15 MB free-tier safe cap
     historyWindowSize: 12,
+    timezone: resolveTimezone(process.env.JARVIS_TIMEZONE),
   };
 }

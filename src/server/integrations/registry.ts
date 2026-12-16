@@ -1,19 +1,17 @@
 import type { StorageRepository } from '../services/database.ts';
 import { runGroundedWebResearch } from '../services/gemini.ts';
+import {
+  detectSecretInMemory,
+  inspectMemoryCandidate,
+  normalizeMemoryCategory,
+  normalizeMemoryKey,
+  normalizeProjectKey,
+} from '../services/memory.ts';
 import type {
   IntegrationContext,
   JarvisIntegration,
   MemoryCategory,
 } from '../types.ts';
-
-const VALID_CATEGORIES = new Set<MemoryCategory>([
-  'preference',
-  'fact',
-  'project',
-  'schedule',
-  'contact',
-  'general',
-]);
 
 export function createJarvisIntegrations(
   storage: StorageRepository,
@@ -21,25 +19,31 @@ export function createJarvisIntegrations(
   const memoryIntegration: JarvisIntegration = {
     id: 'memory',
     name: 'Persistent Memory',
-    description: 'Stores and retrieves long-term personal facts, preferences, and projects.',
+    description:
+      'Stores, searches, updates, and protects long-term personal and project-scoped memories.',
     status: 'active',
     tools: [
       {
         type: 'function',
         name: 'save_memory',
         description:
-          'Save or update a long-term memory about the user (preference, fact, project, schedule, or contact).',
+          'Save a durable long-term memory (preference, fact, project, schedule, contact, decision, important_date, or general). Rejects secrets/credentials and flags duplicates or conflicts for clarification.',
         parameters: {
           type: 'object',
           properties: {
             memoryKey: {
               type: 'string',
-              description: 'Short snake_case identifier, e.g. preferred_coffee or current_project',
+              description: 'Short snake_case identifier, e.g. dmw_delivery_deadline or preferred_coffee',
             },
             category: {
               type: 'string',
               description:
-                'One of: preference, fact, project, schedule, contact, general',
+                'One of: preference, fact, project, schedule, contact, decision, important_date, general',
+            },
+            projectKey: {
+              type: 'string',
+              description:
+                'Optional project slug when scoped to a project, e.g. dmw, wwcf_pandi, school, personal, tech',
             },
             content: {
               type: 'string',
@@ -49,14 +53,80 @@ export function createJarvisIntegrations(
               type: 'number',
               description: 'Importance from 1 (low) to 5 (critical). Default 3.',
             },
+            confirmOverwrite: {
+              type: 'boolean',
+              description:
+                'Set true only when Sir has explicitly confirmed replacing an existing conflicting memory.',
+            },
           },
           required: ['memoryKey', 'category', 'content'],
         },
       },
       {
         type: 'function',
+        name: 'update_memory',
+        description:
+          'Explicitly update or revise an existing stored long-term memory by memoryKey.',
+        parameters: {
+          type: 'object',
+          properties: {
+            memoryKey: {
+              type: 'string',
+              description: 'Exact memoryKey of the memory to update.',
+            },
+            content: {
+              type: 'string',
+              description: 'Updated factual content.',
+            },
+            category: {
+              type: 'string',
+              description:
+                'Optional updated category: preference, fact, project, schedule, contact, decision, important_date, general',
+            },
+            projectKey: {
+              type: 'string',
+              description: 'Optional updated project slug.',
+            },
+            importance: {
+              type: 'number',
+              description: 'Optional updated importance from 1 to 5.',
+            },
+          },
+          required: ['memoryKey', 'content'],
+        },
+      },
+      {
+        type: 'function',
+        name: 'search_memories',
+        description:
+          'Search stored long-term memories by keyword, topic, category, or projectKey.',
+        parameters: {
+          type: 'object',
+          properties: {
+            query: {
+              type: 'string',
+              description: 'Search keywords, topic, or project name (e.g. DMW, deadline, coffee).',
+            },
+            category: {
+              type: 'string',
+              description: 'Optional category filter.',
+            },
+            projectKey: {
+              type: 'string',
+              description: 'Optional project slug filter.',
+            },
+            limit: {
+              type: 'number',
+              description: 'Maximum results to return (default 10).',
+            },
+          },
+          required: ['query'],
+        },
+      },
+      {
+        type: 'function',
         name: 'forget_memory',
-        description: 'Delete a stored long-term memory by its memoryKey.',
+        description: 'Delete a stored long-term memory by its exact memoryKey.',
         parameters: {
           type: 'object',
           properties: {
@@ -71,31 +141,182 @@ export function createJarvisIntegrations(
     ],
     async execute(toolName, args, context) {
       if (toolName === 'save_memory') {
-        const rawCategory = String(args.category ?? 'general').toLowerCase() as MemoryCategory;
-        const category: MemoryCategory = VALID_CATEGORIES.has(rawCategory)
-          ? rawCategory
-          : 'general';
-        const memoryKey = String(args.memoryKey ?? 'note').slice(0, 80);
+        const category: MemoryCategory = normalizeMemoryCategory(args.category);
+        const memoryKey = normalizeMemoryKey(args.memoryKey);
+        const projectKey = normalizeProjectKey(args.projectKey);
         const content = String(args.content ?? '').trim();
         const importance = Number(args.importance ?? 3);
+        const confirmOverwrite = args.confirmOverwrite === true;
 
         if (!content) {
           return { ok: false, error: 'Memory content cannot be empty.' };
         }
+
+        const secretCheck = detectSecretInMemory(memoryKey, content);
+        if (secretCheck.hasSecret) {
+          return {
+            ok: false,
+            rejectedReason: 'secret_detected',
+            error: secretCheck.reason,
+          };
+        }
+
+        const existingMemories = await storage.listMemories(context.telegramUserId, 100);
+        const inspection = inspectMemoryCandidate(
+          {
+            memoryKey,
+            category,
+            projectKey,
+            content,
+            confirmOverwrite,
+          },
+          existingMemories,
+        );
+
+        if (inspection.status === 'duplicate' && inspection.existing) {
+          return {
+            ok: true,
+            duplicatePrevented: true,
+            memoryKey: inspection.existing.memoryKey,
+            category: inspection.existing.category,
+            projectKey: inspection.existing.projectKey ?? null,
+            message: inspection.reason,
+          };
+        }
+
+        if (inspection.status === 'conflict' && inspection.existing) {
+          return {
+            ok: false,
+            conflictDetected: true,
+            needsClarification: true,
+            existingMemory: {
+              memoryKey: inspection.existing.memoryKey,
+              category: inspection.existing.category,
+              projectKey: inspection.existing.projectKey ?? null,
+              content: inspection.existing.content,
+              updatedAt: inspection.existing.updatedAt,
+            },
+            message: inspection.reason,
+          };
+        }
+
         const saved = await storage.upsertMemory({
           telegramUserId: context.telegramUserId,
           category,
           memoryKey,
+          projectKey,
           content,
           importance: Number.isFinite(importance) ? importance : 3,
         });
-        return { ok: true, memoryKey: saved.memoryKey, category: saved.category };
+        return {
+          ok: true,
+          memoryKey: saved.memoryKey,
+          category: saved.category,
+          projectKey: saved.projectKey ?? null,
+        };
+      }
+
+      if (toolName === 'update_memory') {
+        const memoryKey = normalizeMemoryKey(args.memoryKey);
+        const content = String(args.content ?? '').trim();
+        if (!content) {
+          return { ok: false, error: 'Updated memory content cannot be empty.' };
+        }
+
+        const secretCheck = detectSecretInMemory(memoryKey, content);
+        if (secretCheck.hasSecret) {
+          return {
+            ok: false,
+            rejectedReason: 'secret_detected',
+            error: secretCheck.reason,
+          };
+        }
+
+        const existing = await storage.getMemory(context.telegramUserId, memoryKey);
+        const category = args.category
+          ? normalizeMemoryCategory(args.category)
+          : (existing?.category ?? 'general');
+        const projectKey =
+          args.projectKey !== undefined
+            ? normalizeProjectKey(args.projectKey)
+            : (existing?.projectKey ?? null);
+        const importance =
+          args.importance !== undefined ? Number(args.importance) : (existing?.importance ?? 3);
+
+        const saved = await storage.upsertMemory({
+          telegramUserId: context.telegramUserId,
+          category,
+          memoryKey,
+          projectKey,
+          content,
+          importance,
+        });
+        return {
+          ok: true,
+          updated: Boolean(existing),
+          memoryKey: saved.memoryKey,
+          category: saved.category,
+          projectKey: saved.projectKey ?? null,
+          previousContent: existing?.content ?? null,
+          content: saved.content,
+        };
+      }
+
+      if (toolName === 'search_memories') {
+        const query = String(args.query ?? '').trim();
+        const category = args.category ? normalizeMemoryCategory(args.category) : undefined;
+        const projectKey =
+          args.projectKey !== undefined ? normalizeProjectKey(args.projectKey) : undefined;
+        const limit =
+          typeof args.limit === 'number' && Number.isFinite(args.limit)
+            ? Math.min(25, Math.max(1, Math.round(args.limit)))
+            : 10;
+
+        const results = await storage.searchMemories(context.telegramUserId, query, {
+          category,
+          projectKey,
+          limit,
+        });
+        return {
+          ok: true,
+          count: results.length,
+          memories: results.map((m) => ({
+            memoryKey: m.memoryKey,
+            category: m.category,
+            projectKey: m.projectKey ?? null,
+            importance: m.importance,
+            content: m.content,
+            updatedAt: m.updatedAt,
+          })),
+        };
       }
 
       if (toolName === 'forget_memory') {
-        const memoryKey = String(args.memoryKey ?? '').trim();
-        const deleted = await storage.deleteMemory(context.telegramUserId, memoryKey);
-        return { ok: true, deleted, memoryKey };
+        const rawKey = String(args.memoryKey ?? '').trim();
+        const cleanKey = normalizeMemoryKey(rawKey);
+        const deleted = await storage.deleteMemory(context.telegramUserId, cleanKey);
+        if (deleted) {
+          return { ok: true, deleted: true, memoryKey: cleanKey };
+        }
+        const candidates = await storage.searchMemories(
+          context.telegramUserId,
+          rawKey.replace(/_/g, ' '),
+          { limit: 5 },
+        );
+        return {
+          ok: false,
+          deleted: false,
+          memoryKey: cleanKey,
+          candidates: candidates.map((m) => ({
+            memoryKey: m.memoryKey,
+            category: m.category,
+            content: m.content,
+          })),
+          message:
+            candidates.length > 0
+              ? 'Exact memoryKey not found. Ask Sir which candidate memoryKey to delete.'
+              : 'No matching stored memory was found.',
+        };
       }
 
       return { ok: false, error: `Unsupported memory tool: ${toolName}` };

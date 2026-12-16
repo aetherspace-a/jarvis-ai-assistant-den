@@ -693,7 +693,7 @@ export async function synthesizeSpeechWithGemini(
                 {
                   type: 'speech_metadata',
                   style:
-                    'Natural, calm, warm, and conversational personal assistant with clear pacing and brief natural pauses',
+                    'Calm, composed, intelligent, warm, and crisp executive personal assistant with natural conversational pacing and brief pauses',
                 },
               ],
             },
@@ -824,7 +824,7 @@ export async function generateJarvisReply(
           '',
           'Recent conversation history (oldest to newest):',
           ...options.historyTranscript.map(
-            (turn) => `${turn.role === 'assistant' ? 'JARVIS' : 'User'}: ${turn.content}`,
+            (turn) => `${turn.role === 'assistant' ? 'JARVIS' : 'Sir'}: ${turn.content}`,
           ),
         ].join('\n')
       : '';

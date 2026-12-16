@@ -415,7 +415,7 @@ export function createServerApp(options: CreateServerAppOptions = {}): Express {
       const rateLimitNotice = notifyTelegramError(
         input.chatId,
         input.messageId,
-        `Too many requests. Please wait ${rate.retryAfterSeconds} seconds before sending another message.`,
+        `Too many requests, Sir. Please wait ${rate.retryAfterSeconds} seconds before sending another message.`,
         liveConfig,
       ).catch((err) => {
         log('error', 'telegram_rate_limit_notice_failed', {
@@ -462,7 +462,7 @@ export function createServerApp(options: CreateServerAppOptions = {}): Express {
           await notifyTelegramError(
             input.chatId,
             input.messageId,
-            'I ran into an unexpected error while processing your request. Please try again.',
+            'I ran into an unexpected error while processing your request, Sir. Please try again.',
             liveConfig,
           );
         } catch (notifyErr) {

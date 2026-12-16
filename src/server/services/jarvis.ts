@@ -20,8 +20,12 @@ import {
 import {
   buildJarvisSystemInstruction,
   formatConversationTranscript,
+  formatLocalDateTime,
   formatMemoriesSummary,
+  formatMemoryDetail,
+  formatMemorySearchResults,
   formatRemindersSummary,
+  normalizeMemoryKey,
   parseTelegramCommand,
   selectRelevantIntegrationIds,
   selectRelevantMemories,
@@ -118,7 +122,7 @@ export async function processAuthorizedTelegramMessage(
     if (command) {
       switch (command.type) {
         case 'start': {
-          const user = await timeStage('supabase_user_lookup', () =>
+          await timeStage('supabase_user_lookup', () =>
             storage.upsertUser(
               {
                 telegramUserId: input.userId,
@@ -128,8 +132,9 @@ export async function processAuthorizedTelegramMessage(
               config.defaultTtsVoice,
             ),
           );
+          const localTime = formatLocalDateTime(new Date(), config.timezone);
           const greeting = [
-            `Good day${user.firstName ? `, ${user.firstName}` : ''}. I am JARVIS.`,
+            `Good ${localTime.periodOfDay}, Sir. I am JARVIS, at your service.`,
             '',
             'Send a text message, voice note, document, or image whenever you need assistance.',
             '',
@@ -138,7 +143,7 @@ export async function processAuthorizedTelegramMessage(
             '/voice always - Always reply with audio',
             '/voice text - Text replies only',
             '/speak <prompt> - Request a spoken response',
-            '/memory - View stored memories',
+            '/memory - View, search, show, or delete memories',
             '/reminders - View pending reminders',
             '/reset - Clear recent conversation history',
             '/status - Check system status',
@@ -162,10 +167,13 @@ export async function processAuthorizedTelegramMessage(
             ),
           );
           const helpText = [
-            'Available commands:',
+            'Available commands, Sir:',
             '/voice auto | always | text - Set voice reply mode',
             '/speak <message> - Reply with a spoken message',
-            '/memory - View stored memories',
+            '/memory - List stored memories',
+            '/memory search <query> - Search memories',
+            '/memory show <key> - Inspect a memory by key',
+            '/memory delete <key> - Delete a memory by key',
             '/reminders - View pending reminders',
             '/reset - Clear recent conversation history',
             '/status - Check system status',
@@ -198,8 +206,10 @@ export async function processAuthorizedTelegramMessage(
             user.preferredVoice,
             config.defaultTtsVoice,
           );
+          const localTime = formatLocalDateTime(new Date(), config.timezone);
           const statusMsg = [
-            'System status:',
+            'System status, Sir:',
+            `- Local time (${localTime.timeZone}): ${localTime.formatted}`,
             `- Storage: ${storage.mode === 'supabase' ? 'Supabase PostgreSQL' : 'In-Memory Fallback'}`,
             `- Voice mode: ${user.voiceMode} (${effectiveVoice})`,
             `- Stored memories: ${memories.length}`,
@@ -231,7 +241,7 @@ export async function processAuthorizedTelegramMessage(
           ]);
           await telegram.sendTextMessage(
             input.chatId,
-            `Cleared ${count} recent conversation messages. Your stored memories and reminders remain intact.`,
+            `Cleared ${count} recent conversation messages, Sir. Your stored memories and reminders remain intact.`,
             input.messageId,
           );
           logStageTiming('total_processing_time', Date.now() - totalStartedAt, {
@@ -241,19 +251,94 @@ export async function processAuthorizedTelegramMessage(
         }
 
         case 'memory': {
-          const [, memories] = await Promise.all([
-            timeStage('supabase_user_lookup', () =>
-              storage.upsertUser(
-                {
-                  telegramUserId: input.userId,
-                  username: input.username,
-                  firstName: input.firstName,
-                },
-                config.defaultTtsVoice,
-              ),
+          await timeStage('supabase_user_lookup', () =>
+            storage.upsertUser(
+              {
+                telegramUserId: input.userId,
+                username: input.username,
+                firstName: input.firstName,
+              },
+              config.defaultTtsVoice,
             ),
-            timeStage('memory_retrieval', () => storage.listMemories(input.userId, 25)),
-          ]);
+          );
+
+          if (command.action === 'search') {
+            if (!command.query) {
+              await telegram.sendTextMessage(
+                input.chatId,
+                'Usage, Sir: /memory search <keywords>',
+                input.messageId,
+              );
+              return { handled: true, action: 'command_memory_search_empty' };
+            }
+            const matches = await timeStage('memory_retrieval', () =>
+              storage.searchMemories(input.userId, command.query, { limit: 15 }),
+            );
+            await telegram.sendTextMessage(
+              input.chatId,
+              formatMemorySearchResults(command.query, matches),
+              input.messageId,
+            );
+            logStageTiming('total_processing_time', Date.now() - totalStartedAt, {
+              action: 'command_memory_search',
+            });
+            return { handled: true, action: 'command_memory_search' };
+          }
+
+          if (command.action === 'show') {
+            if (!command.memoryKey) {
+              await telegram.sendTextMessage(
+                input.chatId,
+                'Usage, Sir: /memory show <memory_key>',
+                input.messageId,
+              );
+              return { handled: true, action: 'command_memory_show_empty' };
+            }
+            const memory = await timeStage('memory_retrieval', () =>
+              storage.getMemory(input.userId, command.memoryKey),
+            );
+            await telegram.sendTextMessage(
+              input.chatId,
+              memory
+                ? formatMemoryDetail(memory)
+                : `No memory found for key "${normalizeMemoryKey(command.memoryKey)}", Sir.`,
+              input.messageId,
+            );
+            logStageTiming('total_processing_time', Date.now() - totalStartedAt, {
+              action: 'command_memory_show',
+            });
+            return { handled: true, action: 'command_memory_show' };
+          }
+
+          if (command.action === 'delete') {
+            if (!command.memoryKey) {
+              await telegram.sendTextMessage(
+                input.chatId,
+                'Usage, Sir: /memory delete <memory_key>',
+                input.messageId,
+              );
+              return { handled: true, action: 'command_memory_delete_empty' };
+            }
+            const cleanKey = normalizeMemoryKey(command.memoryKey);
+            const deleted = await timeStage('memory_retrieval', () =>
+              storage.deleteMemory(input.userId, cleanKey),
+            );
+            await telegram.sendTextMessage(
+              input.chatId,
+              deleted
+                ? `Deleted memory "${cleanKey}", Sir.`
+                : `No memory found for key "${cleanKey}", Sir.`,
+              input.messageId,
+            );
+            logStageTiming('total_processing_time', Date.now() - totalStartedAt, {
+              action: 'command_memory_delete',
+            });
+            return { handled: true, action: 'command_memory_delete' };
+          }
+
+          const memories = await timeStage('memory_retrieval', () =>
+            storage.listMemories(input.userId, 25),
+          );
           await telegram.sendTextMessage(
             input.chatId,
             formatMemoriesSummary(memories),
@@ -296,7 +381,7 @@ export async function processAuthorizedTelegramMessage(
           if (command.mode === 'invalid') {
             await telegram.sendTextMessage(
               input.chatId,
-              'Usage: /voice auto, /voice always, or /voice text',
+              'Usage, Sir: /voice auto, /voice always, or /voice text',
               input.messageId,
             );
             return { handled: true, action: 'command_voice_invalid' };
@@ -314,7 +399,7 @@ export async function processAuthorizedTelegramMessage(
           await storage.updateUserVoiceMode(input.userId, command.mode);
           await telegram.sendTextMessage(
             input.chatId,
-            `Voice reply mode set to ${command.mode}.`,
+            `Voice reply mode set to ${command.mode}, Sir.`,
             input.messageId,
           );
           logStageTiming('total_processing_time', Date.now() - totalStartedAt, {
@@ -327,7 +412,7 @@ export async function processAuthorizedTelegramMessage(
           if (!command.prompt) {
             await telegram.sendTextMessage(
               input.chatId,
-              'Include a prompt after /speak, for example: /speak Brief me on today’s priorities.',
+              'Please include a prompt after /speak, Sir. For example: /speak Brief me on today’s priorities.',
               input.messageId,
             );
             return { handled: true, action: 'command_speak_empty' };
@@ -365,7 +450,7 @@ export async function processAuthorizedTelegramMessage(
       timeStage('history_retrieval', () =>
         storage.getRecentMessages(input.userId, config.historyWindowSize),
       ),
-      timeStage('memory_retrieval', () => storage.listMemories(input.userId, 25)),
+      timeStage('memory_retrieval', () => storage.listMemories(input.userId, 50)),
       timeStage('reminders_retrieval', () => storage.listReminders(input.userId, 'pending')),
     ]);
 
@@ -385,7 +470,7 @@ export async function processAuthorizedTelegramMessage(
         if (!transcript) {
           await telegram.sendTextMessage(
             input.chatId,
-            'I could not make out any speech in that voice note. Please send it again or type your message.',
+            'I could not make out any speech in that voice note, Sir. Please send it again or type your message.',
             input.messageId,
           );
           return {
@@ -448,7 +533,7 @@ export async function processAuthorizedTelegramMessage(
 
         await telegram.sendTextMessage(
           input.chatId,
-          `Received "${fileName}" (${mimeType}). I can currently analyze images, PDFs, and text, code, CSV, or JSON files.`,
+          `Received "${fileName}" (${mimeType}), Sir. I can currently analyze images, PDFs, and text, code, CSV, or JSON files.`,
           input.messageId,
         );
         return {
@@ -488,8 +573,10 @@ export async function processAuthorizedTelegramMessage(
       config.defaultTtsVoice,
     );
 
-    // 3. Select relevant memories and tools to minimize prompt bloat and latency
-    const relevantMemories = selectRelevantMemories(userPrompt, memories, 8);
+    // 3. Select relevant memories (prompt + recent conversation context) and tools to minimize prompt bloat and latency
+    const relevantMemories = selectRelevantMemories(userPrompt, memories, 8, {
+      recentMessages: history,
+    });
     const relevantIntegrationIds = selectRelevantIntegrationIds(
       userPrompt,
       Boolean(prepared.attachment),
@@ -503,6 +590,7 @@ export async function processAuthorizedTelegramMessage(
       relevantMemories,
       reminders,
       shouldReplyWithVoice,
+      { timeZone: config.timezone },
     );
     const historyTranscript = formatConversationTranscript(
       history,
@@ -617,12 +705,12 @@ export async function processAuthorizedTelegramMessage(
     };
   } catch (error) {
     let userNotice =
-      'I ran into a temporary issue handling that request. Please try again shortly.';
+      'I ran into a temporary issue handling that request, Sir. Please try again shortly.';
     let action = 'error_notified';
 
     if (error instanceof TelegramFileDownloadError) {
       userNotice =
-        'I could not download that file from Telegram. Please try sending it again.';
+        'I could not download that file from Telegram, Sir. Please try sending it again.';
       action = 'telegram_download_error';
       log('error', 'jarvis_telegram_download_error', {
         updateId: input.updateId,
@@ -640,7 +728,7 @@ export async function processAuthorizedTelegramMessage(
       });
     } else if (error instanceof Error && error.message.startsWith('Supabase ')) {
       userNotice =
-        'I am having trouble accessing stored memory right now. Please try again shortly.';
+        'I am having trouble accessing stored memory right now, Sir. Please try again shortly.';
       action = 'supabase_error';
       log('error', 'jarvis_supabase_error', {
         updateId: input.updateId,

@@ -34,8 +34,9 @@ CREATE TABLE IF NOT EXISTS public.user_memories (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   telegram_user_id BIGINT NOT NULL REFERENCES public.users(telegram_user_id) ON DELETE CASCADE,
   category TEXT NOT NULL DEFAULT 'general'
-    CHECK (category IN ('preference', 'fact', 'project', 'schedule', 'contact', 'general')),
+    CHECK (category IN ('preference', 'fact', 'project', 'schedule', 'contact', 'decision', 'important_date', 'general')),
   memory_key TEXT NOT NULL,
+  project_key TEXT,
   content TEXT NOT NULL,
   importance SMALLINT NOT NULL DEFAULT 3 CHECK (importance BETWEEN 1 AND 5),
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -45,6 +46,9 @@ CREATE TABLE IF NOT EXISTS public.user_memories (
 
 CREATE INDEX IF NOT EXISTS idx_user_memories_user_importance
   ON public.user_memories (telegram_user_id, importance DESC, updated_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_user_memories_user_project
+  ON public.user_memories (telegram_user_id, project_key, updated_at DESC);
 
 -- 4. Reminders (Built-in + Extensible Integration)
 CREATE TABLE IF NOT EXISTS public.reminders (
@@ -78,3 +82,17 @@ ALTER TABLE public.conversation_messages ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.user_memories ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.reminders ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.integration_tasks ENABLE ROW LEVEL SECURITY;
+
+-- Module 2 Incremental Migration (safe to re-run on existing Supabase projects)
+ALTER TABLE public.user_memories
+  ADD COLUMN IF NOT EXISTS project_key TEXT;
+
+ALTER TABLE public.user_memories
+  DROP CONSTRAINT IF EXISTS user_memories_category_check;
+
+ALTER TABLE public.user_memories
+  ADD CONSTRAINT user_memories_category_check
+  CHECK (category IN ('preference', 'fact', 'project', 'schedule', 'contact', 'decision', 'important_date', 'general'));
+
+CREATE INDEX IF NOT EXISTS idx_user_memories_user_project
+  ON public.user_memories (telegram_user_id, project_key, updated_at DESC);
