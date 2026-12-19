@@ -59,6 +59,64 @@ export interface ReminderRecord {
   createdAt: string;
 }
 
+export type ProjectStatus = 'active' | 'paused' | 'completed' | 'archived';
+export type ProjectPriority = 'low' | 'medium' | 'high' | 'critical';
+
+export interface ProjectRecord {
+  id: string;
+  telegramUserId: number;
+  projectKey: string;
+  name: string;
+  description: string;
+  status: ProjectStatus;
+  priority: ProjectPriority;
+  isActive: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type ProjectTaskStatus = 'todo' | 'in_progress' | 'blocked' | 'completed' | 'cancelled';
+
+export interface ProjectTask {
+  id: string;
+  telegramUserId: number;
+  projectKey: string;
+  title: string;
+  description: string;
+  priority: ProjectPriority;
+  status: ProjectTaskStatus;
+  dueAt?: string | null;
+  dependsOnTaskId?: string | null;
+  reminderId?: string | null;
+  completedAt?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type ProjectDecisionStatus = 'active' | 'superseded' | 'revised' | 'deprecated';
+
+export interface ProjectDecision {
+  id: string;
+  telegramUserId: number;
+  projectKey: string;
+  decisionKey: string;
+  title: string;
+  summary: string;
+  reason: string;
+  status: ProjectDecisionStatus;
+  decidedAt: string;
+  supersededByDecisionId?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ProjectWorkspaceSnapshot {
+  project: ProjectRecord;
+  tasks: ProjectTask[];
+  decisions: ProjectDecision[];
+  memories: UserMemory[];
+}
+
 export interface TelegramUser {
   id: number;
   is_bot?: boolean;

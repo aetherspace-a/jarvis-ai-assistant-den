@@ -96,3 +96,85 @@ ALTER TABLE public.user_memories
 
 CREATE INDEX IF NOT EXISTS idx_user_memories_user_project
   ON public.user_memories (telegram_user_id, project_key, updated_at DESC);
+
+-- =============================================================================
+-- Module 3 Incremental Migration: Project Workspaces (safe to re-run)
+-- =============================================================================
+
+-- 6. Persistent Project Workspaces
+CREATE TABLE IF NOT EXISTS public.projects (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  telegram_user_id BIGINT NOT NULL REFERENCES public.users(telegram_user_id) ON DELETE CASCADE,
+  project_key TEXT NOT NULL,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'active'
+    CHECK (status IN ('active', 'paused', 'completed', 'archived')),
+  priority TEXT NOT NULL DEFAULT 'medium'
+    CHECK (priority IN ('low', 'medium', 'high', 'critical')),
+  is_active BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (telegram_user_id, project_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_projects_user_status
+  ON public.projects (telegram_user_id, status, updated_at DESC);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_user_single_active
+  ON public.projects (telegram_user_id)
+  WHERE is_active = TRUE;
+
+-- 7. Project Tasks (with optional task dependency and reminder link)
+CREATE TABLE IF NOT EXISTS public.project_tasks (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  telegram_user_id BIGINT NOT NULL REFERENCES public.users(telegram_user_id) ON DELETE CASCADE,
+  project_key TEXT NOT NULL,
+  title TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  priority TEXT NOT NULL DEFAULT 'medium'
+    CHECK (priority IN ('low', 'medium', 'high', 'critical')),
+  status TEXT NOT NULL DEFAULT 'todo'
+    CHECK (status IN ('todo', 'in_progress', 'blocked', 'completed', 'cancelled')),
+  due_at TIMESTAMPTZ,
+  depends_on_task_id UUID REFERENCES public.project_tasks(id) ON DELETE SET NULL,
+  reminder_id UUID REFERENCES public.reminders(id) ON DELETE SET NULL,
+  completed_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  FOREIGN KEY (telegram_user_id, project_key)
+    REFERENCES public.projects(telegram_user_id, project_key)
+    ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_project_tasks_user_project_status
+  ON public.project_tasks (telegram_user_id, project_key, status, due_at ASC NULLS LAST);
+
+-- 8. Project Decisions (with status and superseding tracking)
+CREATE TABLE IF NOT EXISTS public.project_decisions (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  telegram_user_id BIGINT NOT NULL REFERENCES public.users(telegram_user_id) ON DELETE CASCADE,
+  project_key TEXT NOT NULL,
+  decision_key TEXT NOT NULL,
+  title TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  reason TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'active'
+    CHECK (status IN ('active', 'superseded', 'revised', 'deprecated')),
+  decided_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  superseded_by_decision_id UUID REFERENCES public.project_decisions(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  FOREIGN KEY (telegram_user_id, project_key)
+    REFERENCES public.projects(telegram_user_id, project_key)
+    ON DELETE CASCADE,
+  UNIQUE (telegram_user_id, project_key, decision_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_project_decisions_user_project_status
+  ON public.project_decisions (telegram_user_id, project_key, status, decided_at DESC);
+
+-- Enable Row Level Security (backend connects with SUPABASE_SERVICE_ROLE_KEY)
+ALTER TABLE public.projects ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.project_tasks ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.project_decisions ENABLE ROW LEVEL SECURITY;

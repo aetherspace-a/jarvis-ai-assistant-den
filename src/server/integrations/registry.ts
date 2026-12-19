@@ -7,10 +7,21 @@ import {
   normalizeMemoryKey,
   normalizeProjectKey,
 } from '../services/memory.ts';
+import {
+  inspectProjectDecisionCandidate,
+  normalizeDecisionKey,
+  normalizeProjectPriority,
+  normalizeProjectStatus,
+  normalizeTaskStatus,
+  resolveProjectByKeyOrName,
+} from '../services/projects.ts';
 import type {
   IntegrationContext,
   JarvisIntegration,
   MemoryCategory,
+  ProjectPriority,
+  ProjectStatus,
+  ProjectTaskStatus,
 } from '../types.ts';
 
 export function createJarvisIntegrations(
@@ -566,9 +577,536 @@ export function createJarvisIntegrations(
     },
   };
 
+  const projectsIntegration: JarvisIntegration = {
+    id: 'projects',
+    name: 'Project Workspaces',
+    description:
+      'Manages persistent project workspaces, project tasks with dependencies and reminder links, and project decisions.',
+    status: 'active',
+    tools: [
+      {
+        type: 'function',
+        name: 'create_project',
+        description:
+          'Create a new persistent project workspace. Rejects duplicates and sensitive credentials.',
+        parameters: {
+          type: 'object',
+          properties: {
+            name: { type: 'string', description: 'Project name, e.g. DMW Portal or WWCF Pandi.' },
+            description: { type: 'string', description: 'Short summary of the project goal.' },
+            projectKey: { type: 'string', description: 'Optional unique slug key.' },
+            priority: { type: 'string', description: 'low, medium, high, or critical.' },
+            setActive: { type: 'boolean', description: 'Set as active workspace immediately.' },
+          },
+          required: ['name'],
+        },
+      },
+      {
+        type: 'function',
+        name: 'list_projects',
+        description: 'List Sir’s project workspaces.',
+        parameters: {
+          type: 'object',
+          properties: {
+            includeArchived: { type: 'boolean', description: 'Include archived projects.' },
+          },
+        },
+      },
+      {
+        type: 'function',
+        name: 'get_project_status',
+        description:
+          'Retrieve a project workspace snapshot including tasks, decisions, and scoped project memories.',
+        parameters: {
+          type: 'object',
+          properties: {
+            projectKeyOrName: { type: 'string', description: 'Project key or name.' },
+          },
+          required: ['projectKeyOrName'],
+        },
+      },
+      {
+        type: 'function',
+        name: 'update_project',
+        description: 'Update a project’s name, description, status, or priority.',
+        parameters: {
+          type: 'object',
+          properties: {
+            projectKeyOrName: { type: 'string', description: 'Project key or name.' },
+            name: { type: 'string' },
+            description: { type: 'string' },
+            status: { type: 'string', description: 'active, paused, completed, or archived.' },
+            priority: { type: 'string', description: 'low, medium, high, or critical.' },
+          },
+          required: ['projectKeyOrName'],
+        },
+      },
+      {
+        type: 'function',
+        name: 'switch_active_project',
+        description:
+          'Switch the active project workspace, or pass "none" / "clear" to clear focus.',
+        parameters: {
+          type: 'object',
+          properties: {
+            projectKeyOrName: { type: 'string', description: 'Project key, name, or "none".' },
+          },
+          required: ['projectKeyOrName'],
+        },
+      },
+      {
+        type: 'function',
+        name: 'archive_project',
+        description: 'Archive a project workspace (soft-closes it while keeping history).',
+        parameters: {
+          type: 'object',
+          properties: {
+            projectKeyOrName: { type: 'string', description: 'Project key or name.' },
+          },
+          required: ['projectKeyOrName'],
+        },
+      },
+      {
+        type: 'function',
+        name: 'delete_project',
+        description:
+          'Permanently delete a project and its tasks/decisions. Requires confirmDelete: true after Sir confirms.',
+        parameters: {
+          type: 'object',
+          properties: {
+            projectKeyOrName: { type: 'string', description: 'Project key or name.' },
+            confirmDelete: {
+              type: 'boolean',
+              description: 'Set true ONLY after Sir explicitly confirms permanent deletion.',
+            },
+          },
+          required: ['projectKeyOrName'],
+        },
+      },
+      {
+        type: 'function',
+        name: 'manage_project_task',
+        description:
+          'Create, list, update, complete, or delete tasks inside a project workspace. Can link a reminder and track task dependencies.',
+        parameters: {
+          type: 'object',
+          properties: {
+            action: {
+              type: 'string',
+              description: 'One of: create, list, update, complete, delete.',
+            },
+            projectKeyOrName: { type: 'string', description: 'Project key or name.' },
+            taskIdOrTitle: {
+              type: 'string',
+              description: 'Task ID or title substring for update, complete, or delete.',
+            },
+            title: { type: 'string', description: 'Task title (for create or update).' },
+            description: { type: 'string' },
+            priority: { type: 'string', description: 'low, medium, high, or critical.' },
+            status: {
+              type: 'string',
+              description: 'todo, in_progress, blocked, completed, cancelled, open, or all.',
+            },
+            dueAt: { type: 'string', description: 'Optional ISO-8601 due date.' },
+            dependsOnTaskId: {
+              type: 'string',
+              description: 'Optional task ID in the same project that this task depends on.',
+            },
+            createReminder: {
+              type: 'boolean',
+              description: 'When creating a task, also create and link a Telegram reminder.',
+            },
+          },
+          required: ['action', 'projectKeyOrName'],
+        },
+      },
+      {
+        type: 'function',
+        name: 'record_project_decision',
+        description:
+          'Record, list, or supersede important decisions in a project. Flags conflicting active decisions for Sir’s confirmation.',
+        parameters: {
+          type: 'object',
+          properties: {
+            action: {
+              type: 'string',
+              description: 'One of: record, list, supersede.',
+            },
+            projectKeyOrName: { type: 'string', description: 'Project key or name.' },
+            decisionKey: { type: 'string', description: 'Short snake_case key.' },
+            title: { type: 'string', description: 'Concise decision title.' },
+            summary: { type: 'string', description: 'What was decided.' },
+            reason: { type: 'string', description: 'Optional rationale.' },
+            confirmSupersede: {
+              type: 'boolean',
+              description: 'Set true only after Sir confirms replacing an active conflicting decision.',
+            },
+          },
+          required: ['action', 'projectKeyOrName'],
+        },
+      },
+    ],
+    async execute(toolName, args, context) {
+      const resolveUserProject = async (query: string) => {
+        const all = await storage.listProjects(context.telegramUserId, true);
+        const resolved = resolveProjectByKeyOrName(query, all);
+        if (resolved.ambiguous) {
+          return {
+            error: {
+              ok: false,
+              ambiguous: true,
+              candidates: resolved.candidates.map((p) => ({
+                projectKey: p.projectKey,
+                name: p.name,
+                status: p.status,
+              })),
+              message: `Multiple projects match "${query}". Ask Sir which project he means before proceeding.`,
+            },
+          };
+        }
+        if (!resolved.match) {
+          return {
+            error: {
+              ok: false,
+              message: `No project found matching "${query}".`,
+            },
+          };
+        }
+        return { project: resolved.match };
+      };
+
+      try {
+        if (toolName === 'create_project') {
+          const created = await storage.createProject({
+            telegramUserId: context.telegramUserId,
+            name: String(args.name ?? ''),
+            projectKey: args.projectKey ? String(args.projectKey) : undefined,
+            description: args.description ? String(args.description) : undefined,
+            priority: args.priority
+              ? (normalizeProjectPriority(args.priority) as ProjectPriority)
+              : undefined,
+            setActive: args.setActive === true,
+          });
+          return { ok: true, project: created };
+        }
+
+        if (toolName === 'list_projects') {
+          const projects = await storage.listProjects(
+            context.telegramUserId,
+            args.includeArchived === true,
+          );
+          return { ok: true, count: projects.length, projects };
+        }
+
+        if (toolName === 'get_project_status') {
+          const resolved = await resolveUserProject(String(args.projectKeyOrName ?? ''));
+          if (resolved.error) return resolved.error;
+          const snapshot = await storage.getProjectWorkspace(
+            context.telegramUserId,
+            resolved.project.projectKey,
+          );
+          return snapshot
+            ? { ok: true, workspace: snapshot }
+            : { ok: false, message: 'Project workspace not found.' };
+        }
+
+        if (toolName === 'update_project') {
+          const resolved = await resolveUserProject(String(args.projectKeyOrName ?? ''));
+          if (resolved.error) return resolved.error;
+          const updated = await storage.updateProject(
+            context.telegramUserId,
+            resolved.project.projectKey,
+            {
+              ...(args.name !== undefined ? { name: String(args.name) } : {}),
+              ...(args.description !== undefined
+                ? { description: String(args.description) }
+                : {}),
+              ...(args.status !== undefined
+                ? { status: normalizeProjectStatus(args.status, resolved.project.status) as ProjectStatus }
+                : {}),
+              ...(args.priority !== undefined
+                ? { priority: normalizeProjectPriority(args.priority, resolved.project.priority) as ProjectPriority }
+                : {}),
+            },
+          );
+          return { ok: true, project: updated };
+        }
+
+        if (toolName === 'switch_active_project') {
+          const raw = String(args.projectKeyOrName ?? '').trim();
+          if (!raw || /^(none|clear|off)$/i.test(raw)) {
+            await storage.switchActiveProject(context.telegramUserId, null);
+            return { ok: true, activeProject: null };
+          }
+          const resolved = await resolveUserProject(raw);
+          if (resolved.error) return resolved.error;
+          const switched = await storage.switchActiveProject(
+            context.telegramUserId,
+            resolved.project.projectKey,
+          );
+          return { ok: true, activeProject: switched };
+        }
+
+        if (toolName === 'archive_project') {
+          const resolved = await resolveUserProject(String(args.projectKeyOrName ?? ''));
+          if (resolved.error) return resolved.error;
+          const archived = await storage.archiveProject(
+            context.telegramUserId,
+            resolved.project.projectKey,
+          );
+          return { ok: true, project: archived };
+        }
+
+        if (toolName === 'delete_project') {
+          const resolved = await resolveUserProject(String(args.projectKeyOrName ?? ''));
+          if (resolved.error) return resolved.error;
+          if (args.confirmDelete !== true) {
+            return {
+              ok: false,
+              needsConfirmation: true,
+              project: {
+                projectKey: resolved.project.projectKey,
+                name: resolved.project.name,
+              },
+              message: `Permanent deletion requires confirmation. Ask Sir to confirm deleting "${resolved.project.name}" (${resolved.project.projectKey}), or suggest archiving instead.`,
+            };
+          }
+          const deleted = await storage.deleteProject(
+            context.telegramUserId,
+            resolved.project.projectKey,
+          );
+          return { ok: deleted, deleted, projectKey: resolved.project.projectKey };
+        }
+
+        if (toolName === 'manage_project_task') {
+          const action = String(args.action ?? '').trim().toLowerCase();
+          const resolved = await resolveUserProject(String(args.projectKeyOrName ?? ''));
+          if (resolved.error) return resolved.error;
+          const projectKey = resolved.project.projectKey;
+
+          if (action === 'list') {
+            const rawStatus = String(args.status ?? 'open').trim().toLowerCase();
+            const statusFilter: ProjectTaskStatus | 'open' | 'all' =
+              rawStatus === 'all' || rawStatus === 'open'
+                ? rawStatus
+                : normalizeTaskStatus(rawStatus, 'todo');
+            const tasks = await storage.listProjectTasks(
+              context.telegramUserId,
+              projectKey,
+              statusFilter,
+            );
+            return { ok: true, projectKey, count: tasks.length, tasks };
+          }
+
+          if (action === 'create') {
+            const title = String(args.title ?? '').trim();
+            if (!title) {
+              return { ok: false, error: 'Task title is required.' };
+            }
+            const dueAtRaw = args.dueAt ? String(args.dueAt) : null;
+            const dueAt =
+              dueAtRaw && !Number.isNaN(Date.parse(dueAtRaw))
+                ? new Date(dueAtRaw).toISOString()
+                : null;
+            let reminderId: string | null = null;
+            if (args.createReminder === true) {
+              const reminder = await storage.createReminder({
+                telegramUserId: context.telegramUserId,
+                chatId: context.chatId,
+                title: `[${resolved.project.name}] ${title}`,
+                dueAt,
+              });
+              reminderId = reminder.id;
+            }
+            const task = await storage.createProjectTask({
+              telegramUserId: context.telegramUserId,
+              projectKey,
+              title,
+              description: args.description ? String(args.description) : undefined,
+              priority: args.priority ? normalizeProjectPriority(args.priority) : undefined,
+              dueAt,
+              dependsOnTaskId: args.dependsOnTaskId ? String(args.dependsOnTaskId) : null,
+              reminderId,
+            });
+            return { ok: true, task, reminderLinked: Boolean(reminderId) };
+          }
+
+          if (action === 'complete') {
+            const needle = String(args.taskIdOrTitle ?? args.title ?? '').trim();
+            if (!needle) {
+              return { ok: false, error: 'taskIdOrTitle is required to complete a task.' };
+            }
+            const completed = await storage.completeProjectTask(
+              context.telegramUserId,
+              projectKey,
+              needle,
+            );
+            return completed
+              ? { ok: true, task: completed }
+              : { ok: false, message: `No matching open task found for "${needle}".` };
+          }
+
+          if (action === 'update') {
+            const needle = String(args.taskIdOrTitle ?? '').trim().toLowerCase();
+            if (!needle) {
+              return { ok: false, error: 'taskIdOrTitle is required to update a task.' };
+            }
+            const tasks = await storage.listProjectTasks(context.telegramUserId, projectKey, 'all');
+            const target = tasks.find(
+              (t) => t.id.toLowerCase() === needle || t.title.toLowerCase().includes(needle),
+            );
+            if (!target) {
+              return { ok: false, message: `No task found matching "${needle}".` };
+            }
+            const updated = await storage.updateProjectTask(
+              context.telegramUserId,
+              projectKey,
+              target.id,
+              {
+                ...(args.title !== undefined ? { title: String(args.title) } : {}),
+                ...(args.description !== undefined
+                  ? { description: String(args.description) }
+                  : {}),
+                ...(args.priority !== undefined
+                  ? { priority: normalizeProjectPriority(args.priority, target.priority) }
+                  : {}),
+                ...(args.status !== undefined
+                  ? { status: normalizeTaskStatus(args.status, target.status) }
+                  : {}),
+                ...(args.dueAt !== undefined
+                  ? {
+                      dueAt:
+                        args.dueAt && !Number.isNaN(Date.parse(String(args.dueAt)))
+                          ? new Date(String(args.dueAt)).toISOString()
+                          : null,
+                    }
+                  : {}),
+                ...(args.dependsOnTaskId !== undefined
+                  ? {
+                      dependsOnTaskId: args.dependsOnTaskId
+                        ? String(args.dependsOnTaskId)
+                        : null,
+                    }
+                  : {}),
+              },
+            );
+            return { ok: true, task: updated };
+          }
+
+          if (action === 'delete') {
+            const needle = String(args.taskIdOrTitle ?? '').trim().toLowerCase();
+            if (!needle) {
+              return { ok: false, error: 'taskIdOrTitle is required to delete a task.' };
+            }
+            const tasks = await storage.listProjectTasks(context.telegramUserId, projectKey, 'all');
+            const target = tasks.find(
+              (t) => t.id.toLowerCase() === needle || t.title.toLowerCase().includes(needle),
+            );
+            if (!target) {
+              return { ok: false, message: `No task found matching "${needle}".` };
+            }
+            const deleted = await storage.deleteProjectTask(
+              context.telegramUserId,
+              projectKey,
+              target.id,
+            );
+            return { ok: deleted, deleted, taskId: target.id };
+          }
+
+          return { ok: false, error: `Unsupported task action: ${action}` };
+        }
+
+        if (toolName === 'record_project_decision') {
+          const action = String(args.action ?? 'record').trim().toLowerCase();
+          const resolved = await resolveUserProject(String(args.projectKeyOrName ?? ''));
+          if (resolved.error) return resolved.error;
+          const projectKey = resolved.project.projectKey;
+
+          if (action === 'list') {
+            const decisions = await storage.listProjectDecisions(
+              context.telegramUserId,
+              projectKey,
+              'all',
+            );
+            return { ok: true, projectKey, count: decisions.length, decisions };
+          }
+
+          if (action === 'record' || action === 'supersede') {
+            const title = String(args.title ?? '').trim();
+            const summary = String(args.summary ?? '').trim();
+            if (!title || !summary) {
+              return { ok: false, error: 'Decision title and summary are required.' };
+            }
+            const decisionKey = normalizeDecisionKey(args.decisionKey || title);
+            const confirmSupersede = args.confirmSupersede === true || action === 'supersede';
+
+            const existing = await storage.listProjectDecisions(
+              context.telegramUserId,
+              projectKey,
+              'all',
+            );
+            const inspection = inspectProjectDecisionCandidate(
+              { decisionKey, title, summary, confirmSupersede },
+              existing,
+            );
+
+            if (inspection.status === 'duplicate' && inspection.existing) {
+              return {
+                ok: true,
+                duplicatePrevented: true,
+                decision: inspection.existing,
+                message: inspection.reason,
+              };
+            }
+
+            if (inspection.status === 'conflict' && inspection.existing) {
+              return {
+                ok: false,
+                conflictDetected: true,
+                needsClarification: true,
+                existingDecision: inspection.existing,
+                message: inspection.reason,
+              };
+            }
+
+            const existingConflictToSupersede =
+              confirmSupersede
+                ? existing.find(
+                    (d) =>
+                      d.status === 'active' &&
+                      d.decisionKey.toLowerCase() === decisionKey.toLowerCase(),
+                  )?.id ?? null
+                : null;
+
+            const saved = await storage.recordProjectDecision({
+              telegramUserId: context.telegramUserId,
+              projectKey,
+              decisionKey,
+              title,
+              summary,
+              reason: args.reason ? String(args.reason) : undefined,
+              supersedeDecisionId: existingConflictToSupersede,
+            });
+            return { ok: true, decision: saved };
+          }
+
+          return { ok: false, error: `Unsupported decision action: ${action}` };
+        }
+
+        return { ok: false, error: `Unsupported project tool: ${toolName}` };
+      } catch (error) {
+        return {
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
+    },
+  };
+
   return [
     memoryIntegration,
     remindersIntegration,
+    projectsIntegration,
     webResearchIntegration,
     fileAnalysisIntegration,
     gmailIntegration,

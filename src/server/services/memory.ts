@@ -165,12 +165,23 @@ export type MemoryCommandAction =
   | { action: 'show'; memoryKey: string }
   | { action: 'delete'; memoryKey: string };
 
+export type ProjectCommandAction =
+  | { action: 'list' }
+  | { action: 'create'; name: string; description?: string }
+  | { action: 'show'; query: string }
+  | { action: 'switch'; query: string }
+  | { action: 'tasks'; query: string }
+  | { action: 'archive'; query: string }
+  | { action: 'delete'; query: string; confirmed: boolean };
+
 export type ParsedCommand =
   | { type: 'start' }
   | { type: 'help' }
   | { type: 'status' }
   | { type: 'reset' }
   | ({ type: 'memory' } & MemoryCommandAction)
+  | { type: 'projects' }
+  | ({ type: 'project' } & ProjectCommandAction)
   | { type: 'reminders' }
   | { type: 'voice'; mode: 'auto' | 'always' | 'text' | 'invalid'; arg?: string }
   | { type: 'speak'; prompt: string }
@@ -217,6 +228,54 @@ export function parseTelegramCommand(text: string | undefined): ParsedCommand {
       }
       // Treat `/memory <query>` as a direct search
       return { type: 'memory', action: 'search', query: arg };
+    }
+    case '/projects':
+      return { type: 'projects' };
+    case '/project': {
+      if (!arg || arg.toLowerCase() === 'list') {
+        return { type: 'project', action: 'list' };
+      }
+      const subSpace = arg.indexOf(' ');
+      const sub = (subSpace === -1 ? arg : arg.slice(0, subSpace)).toLowerCase();
+      const rest = subSpace === -1 ? '' : arg.slice(subSpace + 1).trim();
+      if (sub === 'create' || sub === 'new' || sub === 'add') {
+        const pipeIdx = rest.indexOf('|');
+        if (pipeIdx === -1) {
+          return { type: 'project', action: 'create', name: rest };
+        }
+        return {
+          type: 'project',
+          action: 'create',
+          name: rest.slice(0, pipeIdx).trim(),
+          description: rest.slice(pipeIdx + 1).trim(),
+        };
+      }
+      if (sub === 'show' || sub === 'view' || sub === 'info' || sub === 'status') {
+        return { type: 'project', action: 'show', query: rest };
+      }
+      if (sub === 'switch' || sub === 'use' || sub === 'focus' || sub === 'select') {
+        return { type: 'project', action: 'switch', query: rest };
+      }
+      if (sub === 'tasks' || sub === 'task') {
+        return { type: 'project', action: 'tasks', query: rest };
+      }
+      if (sub === 'archive') {
+        return { type: 'project', action: 'archive', query: rest };
+      }
+      if (sub === 'delete' || sub === 'remove') {
+        const confirmMatch = rest.match(/^(.*?)\s+(?:--confirm|confirm)$/i);
+        if (confirmMatch) {
+          return {
+            type: 'project',
+            action: 'delete',
+            query: confirmMatch[1].trim(),
+            confirmed: true,
+          };
+        }
+        return { type: 'project', action: 'delete', query: rest, confirmed: false };
+      }
+      // Treat `/project <name>` as a shortcut to show that workspace
+      return { type: 'project', action: 'show', query: arg };
     }
     case '/reminders':
       return { type: 'reminders' };
@@ -392,6 +451,7 @@ export function inspectMemoryCandidate(
 export interface SelectRelevantMemoriesOptions {
   recentMessages?: readonly ConversationMessage[];
   activeProjectKey?: string | null;
+  isolateOtherProjects?: boolean;
   nowMs?: number;
 }
 
@@ -401,8 +461,16 @@ export function selectRelevantMemories(
   maxCount: number = 8,
   options: SelectRelevantMemoriesOptions = {},
 ): UserMemory[] {
-  if (memories.length <= maxCount) {
-    return [...memories].sort(
+  const activeProject = normalizeProjectKey(options.activeProjectKey);
+  const candidateMemories =
+    options.isolateOtherProjects && activeProject
+      ? memories.filter(
+          (m) => !m.projectKey || m.projectKey.toLowerCase() === activeProject,
+        )
+      : memories;
+
+  if (candidateMemories.length <= maxCount) {
+    return [...candidateMemories].sort(
       (a, b) => b.importance - a.importance || b.updatedAt.localeCompare(a.updatedAt),
     );
   }
@@ -413,11 +481,10 @@ export function selectRelevantMemories(
     .map((m) => m.content)
     .join(' ');
   const contextTokens = extractSearchTokens(recentContextText);
-  const activeProject = normalizeProjectKey(options.activeProjectKey);
   const nowMs = options.nowMs ?? Date.now();
 
   if (promptTokens.length === 0 && contextTokens.length === 0 && !activeProject) {
-    return [...memories]
+    return [...candidateMemories]
       .sort((a, b) => b.importance - a.importance || b.updatedAt.localeCompare(a.updatedAt))
       .slice(0, maxCount);
   }
@@ -425,7 +492,7 @@ export function selectRelevantMemories(
   const normalizedPrompt = prompt.toLowerCase();
   const normalizedContext = recentContextText.toLowerCase();
 
-  const scored = memories.map((memory, index) => {
+  const scored = candidateMemories.map((memory, index) => {
     const projectStr = memory.projectKey ? memory.projectKey.replace(/_/g, ' ') : '';
     const haystack = `${memory.memoryKey.replace(/_/g, ' ')} ${memory.category} ${projectStr} ${memory.content}`.toLowerCase();
 
@@ -534,6 +601,9 @@ const REMINDER_INTENT_PATTERN =
 const MEMORY_INTENT_PATTERN =
   /\b(remember|remembered|forget|memory|memories|prefer|preference|preferences|setting|settings|favorite|favourite|decision|decided|deadline|important date|birthday|anniversary|my name|my job|my wife|my husband|my partner|my dog|my cat|i live|i work|i am allergic|i'm allergic|call me|save this|note that|what do you know|update my)\b/i;
 
+const PROJECTS_INTENT_PATTERN =
+  /\b(project|projects|workspace|workspaces|decision|decisions|milestone|deliverable|archive|archived|switch|focus|task|tasks|sprint|backlog|blocked|dependency|depends|supersede|dmw|wwcf|school|remaining tasks|project status)\b/i;
+
 const GMAIL_INTENT_PATTERN = /\b(email|emails|gmail|inbox|mail|draft)\b/i;
 
 const AUTOMATION_INTENT_PATTERN =
@@ -556,6 +626,9 @@ export function selectRelevantIntegrationIds(
   if (REMINDER_INTENT_PATTERN.test(trimmed)) {
     selected.add('reminders');
   }
+  if (PROJECTS_INTENT_PATTERN.test(trimmed)) {
+    selected.add('projects');
+  }
   if (WEB_RESEARCH_INTENT_PATTERN.test(trimmed)) {
     selected.add('web_research');
   }
@@ -572,6 +645,7 @@ export function selectRelevantIntegrationIds(
 export interface SystemInstructionOptions {
   timeZone?: string;
   now?: Date;
+  projectContext?: string;
 }
 
 export function buildJarvisSystemInstruction(
@@ -631,6 +705,7 @@ export function buildJarvisSystemInstruction(
     '- When Sir asks what you remember, search or recall only verified long-term memories or recent history; never invent facts.',
     '- If save_memory reports a conflict or outdated information, ask Sir to clarify before overwriting, or use update_memory when Sir explicitly asks to update.',
     '- Tag project-related memories with projectKey (e.g. dmw, wwcf_pandi, school, personal, tech).',
+    '- Never mix unrelated project data or silently assign tasks, decisions, or memories to the wrong project. If a project reference is ambiguous, ask Sir which project he means first.',
     '- Interpret relative dates and times ("today", "tonight", "tomorrow", "this morning") against the local time zone (' +
       localTime.timeZone +
       ').',
@@ -638,6 +713,9 @@ export function buildJarvisSystemInstruction(
     '- Never invent facts or claim an action succeeded unless the tool returned ok: true.',
     '- Clearly separate completed actions from pending or planned ones.',
     '- If Gmail or Computer Automation is requested while disconnected, say plainly that it is not connected yet, Sir.',
+    ...(options.projectContext
+      ? ['', 'Project workspaces:', options.projectContext]
+      : []),
     '',
     'Long-term structured memories (persistent across sessions):',
     memorySection,

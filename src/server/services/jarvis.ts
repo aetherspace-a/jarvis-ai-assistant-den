@@ -8,7 +8,11 @@ import {
   prepareTextForSpeech,
   type TelegramVoicePayload,
 } from './audio.ts';
-import { getStorageRepository, type StorageRepository } from './database.ts';
+import {
+  getStorageRepository,
+  isMissingProjectsTableError,
+  type StorageRepository,
+} from './database.ts';
 import {
   GeminiQuotaOrAuthError,
   generateJarvisReply,
@@ -30,6 +34,14 @@ import {
   selectRelevantIntegrationIds,
   selectRelevantMemories,
 } from './memory.ts';
+import {
+  formatProjectsList,
+  formatProjectsPromptContext,
+  formatProjectTasks,
+  formatProjectWorkspace,
+  recognizeProjectFromContext,
+  resolveProjectByKeyOrName,
+} from './projects.ts';
 import { TelegramApiClient, TelegramFileDownloadError } from './telegram.ts';
 
 const TEXT_FILE_EXTENSIONS = new Set([
@@ -144,6 +156,7 @@ export async function processAuthorizedTelegramMessage(
             '/voice text - Text replies only',
             '/speak <prompt> - Request a spoken response',
             '/memory - View, search, show, or delete memories',
+            '/projects - Manage project workspaces',
             '/reminders - View pending reminders',
             '/reset - Clear recent conversation history',
             '/status - Check system status',
@@ -174,6 +187,13 @@ export async function processAuthorizedTelegramMessage(
             '/memory search <query> - Search memories',
             '/memory show <key> - Inspect a memory by key',
             '/memory delete <key> - Delete a memory by key',
+            '/projects - List project workspaces',
+            '/project create <name> | <description> - Create a project',
+            '/project show <key|name> - View project workspace',
+            '/project switch <key|name|none> - Set active workspace',
+            '/project tasks [key|name] - List project tasks',
+            '/project archive <key|name> - Archive a project',
+            '/project delete <key|name> confirm - Permanently delete a project',
             '/reminders - View pending reminders',
             '/reset - Clear recent conversation history',
             '/status - Check system status',
@@ -186,7 +206,7 @@ export async function processAuthorizedTelegramMessage(
         }
 
         case 'status': {
-          const [user, memories, reminders] = await Promise.all([
+          const [user, memories, reminders, projects] = await Promise.all([
             timeStage('supabase_user_lookup', () =>
               storage.upsertUser(
                 {
@@ -201,12 +221,19 @@ export async function processAuthorizedTelegramMessage(
             timeStage('reminders_retrieval', () =>
               storage.listReminders(input.userId, 'pending'),
             ),
+            storage.listProjects(input.userId, false).catch((err) => {
+              if (isMissingProjectsTableError(err)) {
+                return [];
+              }
+              throw err;
+            }),
           ]);
           const effectiveVoice = resolveEffectiveVoice(
             user.preferredVoice,
             config.defaultTtsVoice,
           );
           const localTime = formatLocalDateTime(new Date(), config.timezone);
+          const activeProject = projects.find((p) => p.isActive);
           const statusMsg = [
             'System status, Sir:',
             `- Local time (${localTime.timeZone}): ${localTime.formatted}`,
@@ -214,6 +241,7 @@ export async function processAuthorizedTelegramMessage(
             `- Voice mode: ${user.voiceMode} (${effectiveVoice})`,
             `- Stored memories: ${memories.length}`,
             `- Pending reminders: ${reminders.length}`,
+            `- Active projects: ${projects.length}${activeProject ? ` (focused: ${activeProject.name})` : ''}`,
             `- Integrations: ${integrations
               .map((i) => `${i.name} (${i.status === 'active' ? 'available' : 'unavailable'})`)
               .join(', ')}`,
@@ -350,6 +378,297 @@ export async function processAuthorizedTelegramMessage(
           return { handled: true, action: 'command_memory' };
         }
 
+        case 'projects':
+        case 'project': {
+          await timeStage('supabase_user_lookup', () =>
+            storage.upsertUser(
+              {
+                telegramUserId: input.userId,
+                username: input.username,
+                firstName: input.firstName,
+              },
+              config.defaultTtsVoice,
+            ),
+          );
+
+          try {
+            if (command.type === 'projects' || command.action === 'list') {
+              const projects = await storage.listProjects(input.userId, true);
+              await telegram.sendTextMessage(
+                input.chatId,
+                formatProjectsList(projects),
+                input.messageId,
+              );
+              logStageTiming('total_processing_time', Date.now() - totalStartedAt, {
+                action: 'command_projects',
+              });
+              return { handled: true, action: 'command_projects' };
+            }
+
+            if (command.action === 'create') {
+              if (!command.name) {
+                await telegram.sendTextMessage(
+                  input.chatId,
+                  'Usage, Sir: /project create <name> | <description>',
+                  input.messageId,
+                );
+                return { handled: true, action: 'command_project_create_empty' };
+              }
+              const created = await storage.createProject({
+                telegramUserId: input.userId,
+                name: command.name,
+                description: command.description,
+              });
+              await telegram.sendTextMessage(
+                input.chatId,
+                `Created project "${created.name}" (${created.projectKey}), Sir.`,
+                input.messageId,
+              );
+              logStageTiming('total_processing_time', Date.now() - totalStartedAt, {
+                action: 'command_project_create',
+              });
+              return { handled: true, action: 'command_project_create' };
+            }
+
+            if (command.action === 'switch') {
+              if (!command.query) {
+                await telegram.sendTextMessage(
+                  input.chatId,
+                  'Usage, Sir: /project switch <key_or_name> (or "none" to clear)',
+                  input.messageId,
+                );
+                return { handled: true, action: 'command_project_switch_empty' };
+              }
+              if (/^(none|clear|off)$/i.test(command.query)) {
+                await storage.switchActiveProject(input.userId, null);
+                await telegram.sendTextMessage(
+                  input.chatId,
+                  'Cleared the active project workspace, Sir.',
+                  input.messageId,
+                );
+                return { handled: true, action: 'command_project_switch_clear' };
+              }
+              const all = await storage.listProjects(input.userId, true);
+              const resolved = resolveProjectByKeyOrName(command.query, all);
+              if (resolved.ambiguous) {
+                await telegram.sendTextMessage(
+                  input.chatId,
+                  `Multiple projects match "${command.query}", Sir: ${resolved.candidates
+                    .map((p) => `${p.name} (${p.projectKey})`)
+                    .join(', ')}. Please specify the exact project key.`,
+                  input.messageId,
+                );
+                return { handled: true, action: 'command_project_ambiguous' };
+              }
+              if (!resolved.match) {
+                await telegram.sendTextMessage(
+                  input.chatId,
+                  `No project found matching "${command.query}", Sir.`,
+                  input.messageId,
+                );
+                return { handled: true, action: 'command_project_not_found' };
+              }
+              const active = await storage.switchActiveProject(
+                input.userId,
+                resolved.match.projectKey,
+              );
+              await telegram.sendTextMessage(
+                input.chatId,
+                active
+                  ? `Active workspace switched to ${active.name} (${active.projectKey}), Sir.`
+                  : `Could not switch to "${command.query}", Sir.`,
+                input.messageId,
+              );
+              return { handled: true, action: 'command_project_switch' };
+            }
+
+            if (command.action === 'show') {
+              const all = await storage.listProjects(input.userId, true);
+              const query = command.query || all.find((p) => p.isActive)?.projectKey || '';
+              if (!query) {
+                await telegram.sendTextMessage(
+                  input.chatId,
+                  'Usage, Sir: /project show <key_or_name> (or switch to an active project first).',
+                  input.messageId,
+                );
+                return { handled: true, action: 'command_project_show_empty' };
+              }
+              const resolved = resolveProjectByKeyOrName(query, all);
+              if (resolved.ambiguous) {
+                await telegram.sendTextMessage(
+                  input.chatId,
+                  `Multiple projects match "${query}", Sir: ${resolved.candidates
+                    .map((p) => `${p.name} (${p.projectKey})`)
+                    .join(', ')}. Please specify the exact project key.`,
+                  input.messageId,
+                );
+                return { handled: true, action: 'command_project_ambiguous' };
+              }
+              if (!resolved.match) {
+                await telegram.sendTextMessage(
+                  input.chatId,
+                  `No project found matching "${query}", Sir.`,
+                  input.messageId,
+                );
+                return { handled: true, action: 'command_project_not_found' };
+              }
+              const snapshot = await storage.getProjectWorkspace(
+                input.userId,
+                resolved.match.projectKey,
+              );
+              await telegram.sendTextMessage(
+                input.chatId,
+                snapshot
+                  ? formatProjectWorkspace(snapshot)
+                  : `Project "${query}" could not be loaded, Sir.`,
+                input.messageId,
+              );
+              return { handled: true, action: 'command_project_show' };
+            }
+
+            if (command.action === 'tasks') {
+              const all = await storage.listProjects(input.userId, true);
+              const query = command.query || all.find((p) => p.isActive)?.projectKey || '';
+              if (!query) {
+                await telegram.sendTextMessage(
+                  input.chatId,
+                  'Usage, Sir: /project tasks <key_or_name> (or switch to an active project first).',
+                  input.messageId,
+                );
+                return { handled: true, action: 'command_project_tasks_empty' };
+              }
+              const resolved = resolveProjectByKeyOrName(query, all);
+              if (resolved.ambiguous) {
+                await telegram.sendTextMessage(
+                  input.chatId,
+                  `Multiple projects match "${query}", Sir: ${resolved.candidates
+                    .map((p) => `${p.name} (${p.projectKey})`)
+                    .join(', ')}. Please specify the exact project key.`,
+                  input.messageId,
+                );
+                return { handled: true, action: 'command_project_ambiguous' };
+              }
+              if (!resolved.match) {
+                await telegram.sendTextMessage(
+                  input.chatId,
+                  `No project found matching "${query}", Sir.`,
+                  input.messageId,
+                );
+                return { handled: true, action: 'command_project_not_found' };
+              }
+              const tasks = await storage.listProjectTasks(
+                input.userId,
+                resolved.match.projectKey,
+                'all',
+              );
+              await telegram.sendTextMessage(
+                input.chatId,
+                formatProjectTasks(resolved.match, tasks),
+                input.messageId,
+              );
+              return { handled: true, action: 'command_project_tasks' };
+            }
+
+            if (command.action === 'archive') {
+              if (!command.query) {
+                await telegram.sendTextMessage(
+                  input.chatId,
+                  'Usage, Sir: /project archive <key_or_name>',
+                  input.messageId,
+                );
+                return { handled: true, action: 'command_project_archive_empty' };
+              }
+              const all = await storage.listProjects(input.userId, true);
+              const resolved = resolveProjectByKeyOrName(command.query, all);
+              if (resolved.ambiguous) {
+                await telegram.sendTextMessage(
+                  input.chatId,
+                  `Multiple projects match "${command.query}", Sir: ${resolved.candidates
+                    .map((p) => `${p.name} (${p.projectKey})`)
+                    .join(', ')}. Please specify the exact project key.`,
+                  input.messageId,
+                );
+                return { handled: true, action: 'command_project_ambiguous' };
+              }
+              if (!resolved.match) {
+                await telegram.sendTextMessage(
+                  input.chatId,
+                  `No project found matching "${command.query}", Sir.`,
+                  input.messageId,
+                );
+                return { handled: true, action: 'command_project_not_found' };
+              }
+              await storage.archiveProject(input.userId, resolved.match.projectKey);
+              await telegram.sendTextMessage(
+                input.chatId,
+                `Archived project "${resolved.match.name}" (${resolved.match.projectKey}), Sir.`,
+                input.messageId,
+              );
+              return { handled: true, action: 'command_project_archive' };
+            }
+
+            if (command.action === 'delete') {
+              if (!command.query) {
+                await telegram.sendTextMessage(
+                  input.chatId,
+                  'Usage, Sir: /project delete <key_or_name> confirm',
+                  input.messageId,
+                );
+                return { handled: true, action: 'command_project_delete_empty' };
+              }
+              const all = await storage.listProjects(input.userId, true);
+              const resolved = resolveProjectByKeyOrName(command.query, all);
+              if (resolved.ambiguous) {
+                await telegram.sendTextMessage(
+                  input.chatId,
+                  `Multiple projects match "${command.query}", Sir: ${resolved.candidates
+                    .map((p) => `${p.name} (${p.projectKey})`)
+                    .join(', ')}. Please specify the exact project key.`,
+                  input.messageId,
+                );
+                return { handled: true, action: 'command_project_ambiguous' };
+              }
+              if (!resolved.match) {
+                await telegram.sendTextMessage(
+                  input.chatId,
+                  `No project found matching "${command.query}", Sir.`,
+                  input.messageId,
+                );
+                return { handled: true, action: 'command_project_not_found' };
+              }
+              if (!command.confirmed) {
+                await telegram.sendTextMessage(
+                  input.chatId,
+                  `Permanent deletion will remove "${resolved.match.name}" (${resolved.match.projectKey}) along with its tasks and decisions, Sir. To proceed, reply:\n/project delete ${resolved.match.projectKey} confirm\nOr archive it instead with /project archive ${resolved.match.projectKey}.`,
+                  input.messageId,
+                );
+                return { handled: true, action: 'command_project_delete_needs_confirm' };
+              }
+              const deleted = await storage.deleteProject(
+                input.userId,
+                resolved.match.projectKey,
+              );
+              await telegram.sendTextMessage(
+                input.chatId,
+                deleted
+                  ? `Permanently deleted project "${resolved.match.name}" (${resolved.match.projectKey}), Sir.`
+                  : `Could not delete project "${resolved.match.projectKey}", Sir.`,
+                input.messageId,
+              );
+              return { handled: true, action: 'command_project_delete' };
+            }
+          } catch (error) {
+            const msg = isMissingProjectsTableError(error)
+              ? 'Project workspace tables are not set up in Supabase yet, Sir. Please run the Module 3 SQL migration from supabase/schema.sql first.'
+              : error instanceof Error
+                ? error.message
+                : 'Could not complete that project command, Sir.';
+            await telegram.sendTextMessage(input.chatId, msg, input.messageId);
+            return { handled: true, action: 'command_project_error' };
+          }
+          break;
+        }
+
         case 'reminders': {
           const [, reminders] = await Promise.all([
             timeStage('supabase_user_lookup', () =>
@@ -452,6 +771,13 @@ export async function processAuthorizedTelegramMessage(
       ),
       timeStage('memory_retrieval', () => storage.listMemories(input.userId, 50)),
       timeStage('reminders_retrieval', () => storage.listReminders(input.userId, 'pending')),
+      storage.listProjects(input.userId, true).catch((err) => {
+        if (isMissingProjectsTableError(err)) {
+          log('warn', 'supabase_projects_tables_missing_fallback');
+          return [];
+        }
+        throw err;
+      }),
     ]);
 
     const mediaPrepPromise = (async (): Promise<{
@@ -545,7 +871,7 @@ export async function processAuthorizedTelegramMessage(
       return { userPrompt: input.text ?? '' };
     })();
 
-    const [[user, history, memories, reminders], prepared] = await Promise.all([
+    const [[user, history, memories, reminders, projects], prepared] = await Promise.all([
       dbContextPromise,
       mediaPrepPromise,
     ]);
@@ -573,24 +899,59 @@ export async function processAuthorizedTelegramMessage(
       config.defaultTtsVoice,
     );
 
-    // 3. Select relevant memories (prompt + recent conversation context) and tools to minimize prompt bloat and latency
+    // 3. Recognize project context, isolate project memories, and select relevant tools
+    const projectRecognition = recognizeProjectFromContext(userPrompt, projects, history);
+    const focusedProject =
+      projectRecognition.kind === 'matched' ? projectRecognition.project : undefined;
+
+    const [focusedTasks, focusedDecisions] = focusedProject
+      ? await Promise.all([
+          storage.listProjectTasks(input.userId, focusedProject.projectKey, 'open').catch(() => []),
+          storage
+            .listProjectDecisions(input.userId, focusedProject.projectKey, 'active')
+            .catch(() => []),
+        ])
+      : [[], []];
+
     const relevantMemories = selectRelevantMemories(userPrompt, memories, 8, {
       recentMessages: history,
+      activeProjectKey: focusedProject?.projectKey ?? null,
+      isolateOtherProjects: Boolean(focusedProject),
     });
     const relevantIntegrationIds = selectRelevantIntegrationIds(
       userPrompt,
       Boolean(prepared.attachment),
     );
+    if (
+      projectRecognition.kind === 'ambiguous' ||
+      projectRecognition.source === 'prompt' ||
+      (focusedProject &&
+        /\b(task|tasks|decision|status|update|add|create|remember|note|done|complete|finished|remaining|next)\b/i.test(
+          userPrompt,
+        ))
+    ) {
+      relevantIntegrationIds.add('projects');
+    }
     const activeIntegrations = integrations.filter((item) =>
       relevantIntegrationIds.has(item.id),
     );
+
+    const projectContext =
+      projects.length > 0
+        ? formatProjectsPromptContext(
+            projects,
+            projectRecognition,
+            focusedTasks,
+            focusedDecisions,
+          )
+        : undefined;
 
     const systemInstruction = buildJarvisSystemInstruction(
       user,
       relevantMemories,
       reminders,
       shouldReplyWithVoice,
-      { timeZone: config.timezone },
+      { timeZone: config.timezone, projectContext },
     );
     const historyTranscript = formatConversationTranscript(
       history,
