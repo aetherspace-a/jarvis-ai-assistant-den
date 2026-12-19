@@ -12,6 +12,16 @@ import {
   type GeminiModelComparisonReport,
 } from './services/geminiDiagnostics.ts';
 import {
+  completeGmailOAuthCallback,
+  disconnectGmailConnection,
+  getGmailPublicStatus,
+  GmailOAuthConfigError,
+  GmailOAuthExchangeError,
+  GmailOAuthStateError,
+  renderGmailCallbackHtml,
+  startGmailOAuthFlow,
+} from './services/gmailOAuth.ts';
+import {
   processAuthorizedTelegramMessage,
   type ProcessUpdateResult,
 } from './services/jarvis.ts';
@@ -60,6 +70,8 @@ export interface CreateServerAppOptions {
     candidateModel?: string,
   ) => Promise<GeminiModelComparisonReport>;
   storageOverride?: StorageRepository;
+  gmailFetch?: typeof fetch;
+  notifyTelegramText?: (chatId: number, text: string, config: AppConfig) => Promise<void>;
 }
 
 function isPublicHttpsUrl(rawUrl: string): { ok: true; url: string } | { ok: false; error: string } {
@@ -698,6 +710,150 @@ export function createServerApp(options: CreateServerAppOptions = {}): Express {
       const message = error instanceof Error ? error.message : 'Failed to record decision.';
       const status = /not found/i.test(message) ? 404 : /refused|required|invalid/i.test(message) ? 400 : 500;
       res.status(status).json({ ok: false, error: message });
+    }
+  });
+
+  const handleGmailCallback = async (req: Request, res: Response): Promise<void> => {
+    const liveConfig = resolveConfig();
+    const storage = resolveStorage(liveConfig);
+
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+
+    try {
+      const state = typeof req.query?.state === 'string' ? req.query.state : undefined;
+      const code = typeof req.query?.code === 'string' ? req.query.code : undefined;
+      const oauthError = typeof req.query?.error === 'string' ? req.query.error : undefined;
+
+      const result = await completeGmailOAuthCallback({
+        state,
+        code,
+        oauthError,
+        config: liveConfig,
+        storage,
+        fetchImpl: options.gmailFetch,
+      });
+
+      const sendConfirmation =
+        options.notifyTelegramText ??
+        (async (chatId: number, text: string, cfg: AppConfig) => {
+          if (!cfg.telegramBotToken) return;
+          const telegram = new TelegramApiClient(cfg.telegramBotToken);
+          await telegram.sendTextMessage(chatId, text);
+        });
+
+      await sendConfirmation(
+        result.chatId,
+        `Gmail account ${result.status.email} is now connected, Sir. Your credentials are encrypted and stored securely on the server. Email reading and actions are not enabled yet in Module 4.`,
+        liveConfig,
+      ).catch((notifyErr) => {
+        log('warn', 'gmail_oauth_telegram_notify_failed', {
+          telegramUserId: result.telegramUserId,
+          error: notifyErr instanceof Error ? notifyErr.message : String(notifyErr),
+        });
+      });
+
+      res.status(200).send(
+        renderGmailCallbackHtml({
+          ok: true,
+          title: 'Gmail Connected',
+          message:
+            'Your Google account authorization is complete and your credentials are encrypted on the server.',
+          email: result.status.email,
+        }),
+      );
+    } catch (error) {
+      const isBadRequest =
+        error instanceof GmailOAuthStateError ||
+        error instanceof GmailOAuthExchangeError ||
+        error instanceof GmailOAuthConfigError;
+      const safeMessage = isBadRequest
+        ? error.message
+        : 'Unable to complete Gmail authorization right now. Please try /gmail connect again from Telegram.';
+      log('warn', 'gmail_oauth_callback_failed', {
+        errorType: error instanceof Error ? error.name : 'UnknownError',
+      });
+      res.status(isBadRequest ? 400 : 500).send(
+        renderGmailCallbackHtml({
+          ok: false,
+          title: 'Gmail Connection Failed',
+          message: safeMessage,
+        }),
+      );
+    }
+  };
+
+  app.get('/api/integrations/gmail/callback', handleGmailCallback);
+  app.get('/api/integrations/gmail/callback/', handleGmailCallback);
+
+  app.post('/api/integrations/gmail/connect', async (req: Request, res: Response) => {
+    const ctx = authorizeProjectsApi(req, res);
+    if (!ctx) return;
+    const liveConfig = resolveConfig();
+    const rawChatId = Number(req.body?.chatId ?? ctx.userId);
+    const chatId = Number.isSafeInteger(rawChatId) && rawChatId > 0 ? rawChatId : ctx.userId;
+
+    try {
+      const started = await startGmailOAuthFlow({
+        telegramUserId: ctx.userId,
+        chatId,
+        config: liveConfig,
+        storage: ctx.storage,
+      });
+      res.status(200).json({
+        ok: true,
+        authorizationUrl: started.authorizationUrl,
+        expiresAt: started.expiresAt,
+        redirectUri: started.redirectUri,
+        scopes: started.scopes,
+      });
+    } catch (error) {
+      const status =
+        error instanceof GmailOAuthConfigError
+          ? 503
+          : error instanceof GmailOAuthStateError
+            ? 403
+            : 500;
+      res.status(status).json({
+        ok: false,
+        error:
+          error instanceof Error ? error.message : 'Failed to initiate Gmail OAuth flow.',
+      });
+    }
+  });
+
+  app.get('/api/integrations/gmail/status', async (req: Request, res: Response) => {
+    const ctx = authorizeProjectsApi(req, res);
+    if (!ctx) return;
+    try {
+      const status = await getGmailPublicStatus(ctx.userId, resolveConfig(), ctx.storage);
+      res.status(200).json({ ok: true, gmail: status });
+    } catch (error) {
+      res.status(500).json({
+        ok: false,
+        error: error instanceof Error ? error.message : 'Failed to load Gmail status.',
+      });
+    }
+  });
+
+  app.post('/api/integrations/gmail/disconnect', async (req: Request, res: Response) => {
+    const ctx = authorizeProjectsApi(req, res);
+    if (!ctx) return;
+    try {
+      const result = await disconnectGmailConnection({
+        telegramUserId: ctx.userId,
+        config: resolveConfig(),
+        storage: ctx.storage,
+        fetchImpl: options.gmailFetch,
+      });
+      res.status(200).json({ ok: true, ...result });
+    } catch (error) {
+      res.status(500).json({
+        ok: false,
+        error: error instanceof Error ? error.message : 'Failed to disconnect Gmail.',
+      });
     }
   });
 

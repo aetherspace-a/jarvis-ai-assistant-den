@@ -178,3 +178,49 @@ CREATE INDEX IF NOT EXISTS idx_project_decisions_user_project_status
 ALTER TABLE public.projects ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.project_tasks ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.project_decisions ENABLE ROW LEVEL SECURITY;
+
+-- =============================================================================
+-- Module 4 Incremental Migration: Gmail OAuth 2.0 Foundation (safe to re-run)
+-- =============================================================================
+
+-- 9. Gmail OAuth Connections (stores AES-256-GCM encrypted refresh tokens only; no access tokens persisted)
+CREATE TABLE IF NOT EXISTS public.gmail_connections (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  telegram_user_id BIGINT NOT NULL UNIQUE REFERENCES public.users(telegram_user_id) ON DELETE CASCADE,
+  google_sub TEXT,
+  email TEXT NOT NULL,
+  display_name TEXT,
+  scopes TEXT[] NOT NULL DEFAULT '{}'::text[],
+  encrypted_refresh_token TEXT NOT NULL,
+  token_key_version SMALLINT NOT NULL DEFAULT 1,
+  status TEXT NOT NULL DEFAULT 'connected'
+    CHECK (status IN ('connected', 'expired', 'revoked', 'error')),
+  connected_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  last_refreshed_at TIMESTAMPTZ,
+  last_error TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_gmail_connections_status
+  ON public.gmail_connections (status, updated_at DESC);
+
+-- 10. Short-Lived Single-Use Gmail OAuth States (stores SHA-256 state hash + encrypted PKCE verifier)
+CREATE TABLE IF NOT EXISTS public.gmail_oauth_states (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  state_hash TEXT NOT NULL UNIQUE,
+  telegram_user_id BIGINT NOT NULL REFERENCES public.users(telegram_user_id) ON DELETE CASCADE,
+  chat_id BIGINT NOT NULL,
+  encrypted_code_verifier TEXT NOT NULL,
+  redirect_uri TEXT NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  consumed_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_gmail_oauth_states_user_expires
+  ON public.gmail_oauth_states (telegram_user_id, expires_at DESC);
+
+-- Enable Row Level Security (backend connects with SUPABASE_SERVICE_ROLE_KEY)
+ALTER TABLE public.gmail_connections ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.gmail_oauth_states ENABLE ROW LEVEL SECURITY;
+

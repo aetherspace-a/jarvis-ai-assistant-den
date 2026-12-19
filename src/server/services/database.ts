@@ -3,6 +3,9 @@ import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type { AppConfig } from '../config.ts';
 import type {
   ConversationMessage,
+  GmailConnectionRecord,
+  GmailConnectionStatus,
+  GmailOAuthStateRecord,
   InputModality,
   JarvisUser,
   MemoryCategory,
@@ -129,6 +132,28 @@ export interface RecordProjectDecisionInput {
   supersedeDecisionId?: string | null;
 }
 
+export interface CreateGmailOAuthStateInput {
+  stateHash: string;
+  telegramUserId: number;
+  chatId: number;
+  encryptedCodeVerifier: string;
+  redirectUri: string;
+  expiresAt: string;
+}
+
+export interface UpsertGmailConnectionInput {
+  telegramUserId: number;
+  googleSub?: string | null;
+  email: string;
+  displayName?: string | null;
+  scopes: string[];
+  encryptedRefreshToken: string;
+  tokenKeyVersion: number;
+  status: GmailConnectionStatus;
+  lastRefreshedAt?: string | null;
+  lastError?: string | null;
+}
+
 export interface StorageRepository {
   readonly mode: 'supabase' | 'memory-fallback';
   upsertUser(input: UpsertUserInput, defaultVoice: TtsVoiceName): Promise<JarvisUser>;
@@ -203,6 +228,20 @@ export interface StorageRepository {
     decisionIdOrKey: string,
     status: ProjectDecisionStatus,
   ): Promise<ProjectDecision | null>;
+  createGmailOAuthState(input: CreateGmailOAuthStateInput): Promise<GmailOAuthStateRecord>;
+  consumeGmailOAuthState(
+    stateHash: string,
+    nowIso?: string,
+  ): Promise<GmailOAuthStateRecord | null>;
+  deleteGmailOAuthStatesForUser(telegramUserId: number): Promise<number>;
+  upsertGmailConnection(input: UpsertGmailConnectionInput): Promise<GmailConnectionRecord>;
+  getGmailConnection(telegramUserId: number): Promise<GmailConnectionRecord | null>;
+  updateGmailConnectionStatus(
+    telegramUserId: number,
+    status: GmailConnectionStatus,
+    lastError?: string | null,
+  ): Promise<GmailConnectionRecord | null>;
+  deleteGmailConnection(telegramUserId: number): Promise<boolean>;
   logIntegrationTask(
     telegramUserId: number,
     integrationName: string,
@@ -254,6 +293,8 @@ class InMemoryStorageRepository implements StorageRepository {
   private readonly projects = new Map<string, ProjectRecord>();
   private readonly projectTasks: ProjectTask[] = [];
   private readonly projectDecisions: ProjectDecision[] = [];
+  private readonly gmailOAuthStates = new Map<string, GmailOAuthStateRecord>();
+  private readonly gmailConnections = new Map<number, GmailConnectionRecord>();
 
   async upsertUser(input: UpsertUserInput, defaultVoice: TtsVoiceName): Promise<JarvisUser> {
     const now = new Date().toISOString();
@@ -935,6 +976,109 @@ class InMemoryStorageRepository implements StorageRepository {
     return { ...match };
   }
 
+  async createGmailOAuthState(
+    input: CreateGmailOAuthStateInput,
+  ): Promise<GmailOAuthStateRecord> {
+    assertValidTelegramUserId(input.telegramUserId, 'gmail_oauth_state_create');
+    const now = new Date().toISOString();
+    // Prune expired entries
+    for (const [key, entry] of this.gmailOAuthStates) {
+      if (entry.expiresAt <= now) {
+        this.gmailOAuthStates.delete(key);
+      }
+    }
+    const record: GmailOAuthStateRecord = {
+      id: crypto.randomUUID(),
+      stateHash: input.stateHash,
+      telegramUserId: input.telegramUserId,
+      chatId: input.chatId,
+      encryptedCodeVerifier: input.encryptedCodeVerifier,
+      redirectUri: input.redirectUri,
+      expiresAt: input.expiresAt,
+      consumedAt: null,
+      createdAt: now,
+    };
+    this.gmailOAuthStates.set(input.stateHash, record);
+    return { ...record };
+  }
+
+  async consumeGmailOAuthState(
+    stateHash: string,
+    nowIso: string = new Date().toISOString(),
+  ): Promise<GmailOAuthStateRecord | null> {
+    const entry = this.gmailOAuthStates.get(stateHash);
+    if (!entry) return null;
+    if (entry.consumedAt) return null;
+    if (entry.expiresAt <= nowIso) {
+      this.gmailOAuthStates.delete(stateHash);
+      return null;
+    }
+    entry.consumedAt = nowIso;
+    return { ...entry };
+  }
+
+  async deleteGmailOAuthStatesForUser(telegramUserId: number): Promise<number> {
+    assertValidTelegramUserId(telegramUserId, 'gmail_oauth_state_delete');
+    let removed = 0;
+    for (const [key, entry] of this.gmailOAuthStates) {
+      if (entry.telegramUserId === telegramUserId) {
+        this.gmailOAuthStates.delete(key);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
+  async upsertGmailConnection(
+    input: UpsertGmailConnectionInput,
+  ): Promise<GmailConnectionRecord> {
+    assertValidTelegramUserId(input.telegramUserId, 'gmail_connection_upsert');
+    const existing = this.gmailConnections.get(input.telegramUserId);
+    const now = new Date().toISOString();
+    const record: GmailConnectionRecord = {
+      id: existing?.id ?? crypto.randomUUID(),
+      telegramUserId: input.telegramUserId,
+      googleSub: input.googleSub ?? existing?.googleSub ?? null,
+      email: input.email.trim(),
+      displayName: input.displayName ?? existing?.displayName ?? null,
+      scopes: [...input.scopes],
+      encryptedRefreshToken: input.encryptedRefreshToken,
+      tokenKeyVersion: input.tokenKeyVersion,
+      status: input.status,
+      connectedAt: existing?.connectedAt ?? now,
+      lastRefreshedAt: input.lastRefreshedAt ?? existing?.lastRefreshedAt ?? null,
+      lastError: input.lastError ?? null,
+      updatedAt: now,
+    };
+    this.gmailConnections.set(input.telegramUserId, record);
+    return { ...record, scopes: [...record.scopes] };
+  }
+
+  async getGmailConnection(telegramUserId: number): Promise<GmailConnectionRecord | null> {
+    assertValidTelegramUserId(telegramUserId, 'gmail_connection_get');
+    const record = this.gmailConnections.get(telegramUserId);
+    return record ? { ...record, scopes: [...record.scopes] } : null;
+  }
+
+  async updateGmailConnectionStatus(
+    telegramUserId: number,
+    status: GmailConnectionStatus,
+    lastError: string | null = null,
+  ): Promise<GmailConnectionRecord | null> {
+    assertValidTelegramUserId(telegramUserId, 'gmail_connection_status_update');
+    const existing = this.gmailConnections.get(telegramUserId);
+    if (!existing) return null;
+    existing.status = status;
+    existing.lastError = lastError;
+    existing.updatedAt = new Date().toISOString();
+    return { ...existing, scopes: [...existing.scopes] };
+  }
+
+  async deleteGmailConnection(telegramUserId: number): Promise<boolean> {
+    assertValidTelegramUserId(telegramUserId, 'gmail_connection_delete');
+    return this.gmailConnections.delete(telegramUserId);
+  }
+
   async logIntegrationTask(): Promise<void> {
     // No-op in in-memory fallback
   }
@@ -956,6 +1100,10 @@ const PROJECT_TASK_COLUMNS =
   'id, telegram_user_id, project_key, title, description, priority, status, due_at, depends_on_task_id, reminder_id, completed_at, created_at, updated_at';
 const PROJECT_DECISION_COLUMNS =
   'id, telegram_user_id, project_key, decision_key, title, summary, reason, status, decided_at, superseded_by_decision_id, created_at, updated_at';
+const GMAIL_CONNECTION_COLUMNS =
+  'id, telegram_user_id, google_sub, email, display_name, scopes, encrypted_refresh_token, token_key_version, status, connected_at, last_refreshed_at, last_error, updated_at';
+const GMAIL_OAUTH_STATE_COLUMNS =
+  'id, state_hash, telegram_user_id, chat_id, encrypted_code_verifier, redirect_uri, expires_at, consumed_at, created_at';
 
 function isMissingProjectKeyColumnError(message: string | undefined): boolean {
   return Boolean(message && /project_key/i.test(message) && /does not exist|schema cache/i.test(message));
@@ -965,6 +1113,14 @@ export function isMissingProjectsTableError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error ?? '');
   return (
     /(projects|project_tasks|project_decisions)/i.test(message) &&
+    /does not exist|schema cache|relation .* not found|could not find the table/i.test(message)
+  );
+}
+
+export function isMissingGmailTablesError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  return (
+    /(gmail_connections|gmail_oauth_states)/i.test(message) &&
     /does not exist|schema cache|relation .* not found|could not find the table/i.test(message)
   );
 }
@@ -1995,6 +2151,149 @@ export class SupabaseStorageRepository implements StorageRepository {
     return data ? mapProjectDecisionRow(data) : null;
   }
 
+  async createGmailOAuthState(
+    input: CreateGmailOAuthStateInput,
+  ): Promise<GmailOAuthStateRecord> {
+    assertValidTelegramUserId(input.telegramUserId, 'gmail_oauth_state_create');
+    const { data, error } = await this.client
+      .from('gmail_oauth_states')
+      .insert({
+        state_hash: input.stateHash,
+        telegram_user_id: input.telegramUserId,
+        chat_id: input.chatId,
+        encrypted_code_verifier: input.encryptedCodeVerifier,
+        redirect_uri: input.redirectUri,
+        expires_at: input.expiresAt,
+      })
+      .select(GMAIL_OAUTH_STATE_COLUMNS)
+      .single();
+
+    if (error || !data) {
+      this.fail('gmail_oauth_state_create', error?.message ?? 'no data returned', {
+        telegramUserId: input.telegramUserId,
+      });
+    }
+    return mapGmailOAuthStateRow(data);
+  }
+
+  async consumeGmailOAuthState(
+    stateHash: string,
+    nowIso: string = new Date().toISOString(),
+  ): Promise<GmailOAuthStateRecord | null> {
+    const { data, error } = await this.client
+      .from('gmail_oauth_states')
+      .update({ consumed_at: nowIso })
+      .eq('state_hash', stateHash)
+      .is('consumed_at', null)
+      .gt('expires_at', nowIso)
+      .select(GMAIL_OAUTH_STATE_COLUMNS)
+      .maybeSingle();
+
+    if (error) {
+      this.fail('gmail_oauth_state_consume', error.message);
+    }
+    return data ? mapGmailOAuthStateRow(data) : null;
+  }
+
+  async deleteGmailOAuthStatesForUser(telegramUserId: number): Promise<number> {
+    assertValidTelegramUserId(telegramUserId, 'gmail_oauth_state_delete');
+    const { data, error } = await this.client
+      .from('gmail_oauth_states')
+      .delete()
+      .eq('telegram_user_id', telegramUserId)
+      .select('id');
+
+    if (error) {
+      this.fail('gmail_oauth_state_delete', error.message, { telegramUserId });
+    }
+    return data?.length ?? 0;
+  }
+
+  async upsertGmailConnection(
+    input: UpsertGmailConnectionInput,
+  ): Promise<GmailConnectionRecord> {
+    assertValidTelegramUserId(input.telegramUserId, 'gmail_connection_upsert');
+    const now = new Date().toISOString();
+    const { data, error } = await this.client
+      .from('gmail_connections')
+      .upsert(
+        {
+          telegram_user_id: input.telegramUserId,
+          google_sub: input.googleSub ?? null,
+          email: input.email.trim(),
+          display_name: input.displayName ?? null,
+          scopes: [...input.scopes],
+          encrypted_refresh_token: input.encryptedRefreshToken,
+          token_key_version: input.tokenKeyVersion,
+          status: input.status,
+          last_refreshed_at: input.lastRefreshedAt ?? null,
+          last_error: input.lastError ?? null,
+          updated_at: now,
+        },
+        { onConflict: 'telegram_user_id' },
+      )
+      .select(GMAIL_CONNECTION_COLUMNS)
+      .single();
+
+    if (error || !data) {
+      this.fail('gmail_connection_upsert', error?.message ?? 'no data returned', {
+        telegramUserId: input.telegramUserId,
+      });
+    }
+    return mapGmailConnectionRow(data);
+  }
+
+  async getGmailConnection(telegramUserId: number): Promise<GmailConnectionRecord | null> {
+    assertValidTelegramUserId(telegramUserId, 'gmail_connection_get');
+    const { data, error } = await this.client
+      .from('gmail_connections')
+      .select(GMAIL_CONNECTION_COLUMNS)
+      .eq('telegram_user_id', telegramUserId)
+      .maybeSingle();
+
+    if (error) {
+      this.fail('gmail_connection_get', error.message, { telegramUserId });
+    }
+    return data ? mapGmailConnectionRow(data) : null;
+  }
+
+  async updateGmailConnectionStatus(
+    telegramUserId: number,
+    status: GmailConnectionStatus,
+    lastError: string | null = null,
+  ): Promise<GmailConnectionRecord | null> {
+    assertValidTelegramUserId(telegramUserId, 'gmail_connection_status_update');
+    const { data, error } = await this.client
+      .from('gmail_connections')
+      .update({
+        status,
+        last_error: lastError,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('telegram_user_id', telegramUserId)
+      .select(GMAIL_CONNECTION_COLUMNS)
+      .maybeSingle();
+
+    if (error) {
+      this.fail('gmail_connection_status_update', error.message, { telegramUserId });
+    }
+    return data ? mapGmailConnectionRow(data) : null;
+  }
+
+  async deleteGmailConnection(telegramUserId: number): Promise<boolean> {
+    assertValidTelegramUserId(telegramUserId, 'gmail_connection_delete');
+    const { data, error } = await this.client
+      .from('gmail_connections')
+      .delete()
+      .eq('telegram_user_id', telegramUserId)
+      .select('id');
+
+    if (error) {
+      this.fail('gmail_connection_delete', error.message, { telegramUserId });
+    }
+    return (data?.length ?? 0) > 0;
+  }
+
   async logIntegrationTask(
     telegramUserId: number,
     integrationName: string,
@@ -2120,6 +2419,46 @@ function mapProjectDecisionRow(row: Record<string, unknown>): ProjectDecision {
     supersededByDecisionId: (row.superseded_by_decision_id as string | null) ?? null,
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
+  };
+}
+
+function mapGmailConnectionRow(row: Record<string, unknown>): GmailConnectionRecord {
+  const rawStatus = String(row.status ?? 'error');
+  const status: GmailConnectionStatus =
+    rawStatus === 'connected' ||
+    rawStatus === 'expired' ||
+    rawStatus === 'revoked' ||
+    rawStatus === 'error'
+      ? rawStatus
+      : 'error';
+  return {
+    id: String(row.id),
+    telegramUserId: Number(row.telegram_user_id),
+    googleSub: (row.google_sub as string | null) ?? null,
+    email: String(row.email),
+    displayName: (row.display_name as string | null) ?? null,
+    scopes: Array.isArray(row.scopes) ? row.scopes.map(String) : [],
+    encryptedRefreshToken: String(row.encrypted_refresh_token),
+    tokenKeyVersion: Number(row.token_key_version ?? 1),
+    status,
+    connectedAt: String(row.connected_at),
+    lastRefreshedAt: (row.last_refreshed_at as string | null) ?? null,
+    lastError: (row.last_error as string | null) ?? null,
+    updatedAt: String(row.updated_at),
+  };
+}
+
+function mapGmailOAuthStateRow(row: Record<string, unknown>): GmailOAuthStateRecord {
+  return {
+    id: String(row.id),
+    stateHash: String(row.state_hash),
+    telegramUserId: Number(row.telegram_user_id),
+    chatId: Number(row.chat_id),
+    encryptedCodeVerifier: String(row.encrypted_code_verifier),
+    redirectUri: String(row.redirect_uri),
+    expiresAt: String(row.expires_at),
+    consumedAt: (row.consumed_at as string | null) ?? null,
+    createdAt: String(row.created_at),
   };
 }
 

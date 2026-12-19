@@ -26,6 +26,11 @@ export interface AppConfig {
   maxUploadBytes: number;
   historyWindowSize: number;
   timezone: string;
+  googleOAuthClientId?: string;
+  googleOAuthClientSecret?: string;
+  googleOAuthRedirectUri?: string;
+  googleGmailScopes?: string[];
+  tokenEncryptionKey?: string;
 }
 
 export function parseAllowedUserIds(raw: string | undefined): number[] {
@@ -57,6 +62,23 @@ function resolveVoice(raw: string | undefined): TtsVoiceName {
 
 export const DEFAULT_GEMINI_CHAT_MODEL = 'gemini-3.5-flash-lite';
 export const DEFAULT_TIMEZONE = 'Asia/Manila';
+export const DEFAULT_GOOGLE_GMAIL_SCOPES: readonly string[] = [
+  'openid',
+  'email',
+  'https://www.googleapis.com/auth/gmail.readonly',
+];
+
+export function resolveGoogleGmailScopes(raw: string | undefined): string[] {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) {
+    return [...DEFAULT_GOOGLE_GMAIL_SCOPES];
+  }
+  const parsed = trimmed
+    .split(/[\s,]+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  return parsed.length > 0 ? Array.from(new Set(parsed)) : [...DEFAULT_GOOGLE_GMAIL_SCOPES];
+}
 
 export function resolveGeminiChatModel(raw: string | undefined): string {
   const trimmed = (raw ?? '').trim();
@@ -95,5 +117,10 @@ export function getConfig(): AppConfig {
     maxUploadBytes: 15 * 1024 * 1024, // 15 MB free-tier safe cap
     historyWindowSize: 12,
     timezone: resolveTimezone(process.env.JARVIS_TIMEZONE),
+    googleOAuthClientId: (process.env.GOOGLE_OAUTH_CLIENT_ID ?? '').trim(),
+    googleOAuthClientSecret: (process.env.GOOGLE_OAUTH_CLIENT_SECRET ?? '').trim(),
+    googleOAuthRedirectUri: (process.env.GOOGLE_OAUTH_REDIRECT_URI ?? '').trim(),
+    googleGmailScopes: resolveGoogleGmailScopes(process.env.GOOGLE_GMAIL_SCOPES),
+    tokenEncryptionKey: (process.env.TOKEN_ENCRYPTION_KEY ?? '').trim(),
   };
 }

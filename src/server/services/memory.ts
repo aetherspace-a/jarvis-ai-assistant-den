@@ -182,6 +182,7 @@ export type ParsedCommand =
   | ({ type: 'memory' } & MemoryCommandAction)
   | { type: 'projects' }
   | ({ type: 'project' } & ProjectCommandAction)
+  | { type: 'gmail'; action: 'connect' | 'status' | 'disconnect' | 'invalid'; arg?: string }
   | { type: 'reminders' }
   | { type: 'voice'; mode: 'auto' | 'always' | 'text' | 'invalid'; arg?: string }
   | { type: 'speak'; prompt: string }
@@ -276,6 +277,19 @@ export function parseTelegramCommand(text: string | undefined): ParsedCommand {
       }
       // Treat `/project <name>` as a shortcut to show that workspace
       return { type: 'project', action: 'show', query: arg };
+    }
+    case '/gmail': {
+      const sub = arg.toLowerCase();
+      if (!sub || sub === 'status') {
+        return { type: 'gmail', action: 'status' };
+      }
+      if (sub === 'connect' || sub === 'link' || sub === 'auth') {
+        return { type: 'gmail', action: 'connect' };
+      }
+      if (sub === 'disconnect' || sub === 'unlink' || sub === 'revoke') {
+        return { type: 'gmail', action: 'disconnect' };
+      }
+      return { type: 'gmail', action: 'invalid', arg };
     }
     case '/reminders':
       return { type: 'reminders' };

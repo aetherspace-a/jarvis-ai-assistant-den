@@ -10,9 +10,17 @@ import {
 } from './audio.ts';
 import {
   getStorageRepository,
+  isMissingGmailTablesError,
   isMissingProjectsTableError,
   type StorageRepository,
 } from './database.ts';
+import {
+  disconnectGmailConnection,
+  formatGmailStatusMessage,
+  getGmailPublicStatus,
+  GmailOAuthConfigError,
+  startGmailOAuthFlow,
+} from './gmailOAuth.ts';
 import {
   GeminiQuotaOrAuthError,
   generateJarvisReply,
@@ -104,6 +112,7 @@ export interface JarvisPipelineDependencies {
   ) => Promise<{ text: string; toolsUsed: string[] }>;
   synthesizeSpeech?: (text: string, voice: TtsVoiceName) => Promise<Buffer>;
   convertWavToVoice?: (wavBuffer: Buffer) => Promise<TelegramVoicePayload>;
+  gmailFetch?: typeof fetch;
 }
 
 export interface ProcessUpdateResult {
@@ -157,6 +166,7 @@ export async function processAuthorizedTelegramMessage(
             '/speak <prompt> - Request a spoken response',
             '/memory - View, search, show, or delete memories',
             '/projects - Manage project workspaces',
+            '/gmail - Connect, check, or disconnect Gmail',
             '/reminders - View pending reminders',
             '/reset - Clear recent conversation history',
             '/status - Check system status',
@@ -194,6 +204,9 @@ export async function processAuthorizedTelegramMessage(
             '/project tasks [key|name] - List project tasks',
             '/project archive <key|name> - Archive a project',
             '/project delete <key|name> confirm - Permanently delete a project',
+            '/gmail connect - Authorize your Gmail account via Google OAuth',
+            '/gmail status - View Gmail connection status',
+            '/gmail disconnect - Revoke Gmail access and remove stored credentials',
             '/reminders - View pending reminders',
             '/reset - Clear recent conversation history',
             '/status - Check system status',
@@ -206,7 +219,7 @@ export async function processAuthorizedTelegramMessage(
         }
 
         case 'status': {
-          const [user, memories, reminders, projects] = await Promise.all([
+          const [user, memories, reminders, projects, gmailStatus] = await Promise.all([
             timeStage('supabase_user_lookup', () =>
               storage.upsertUser(
                 {
@@ -227,6 +240,7 @@ export async function processAuthorizedTelegramMessage(
               }
               throw err;
             }),
+            getGmailPublicStatus(input.userId, config, storage).catch(() => null),
           ]);
           const effectiveVoice = resolveEffectiveVoice(
             user.preferredVoice,
@@ -234,6 +248,11 @@ export async function processAuthorizedTelegramMessage(
           );
           const localTime = formatLocalDateTime(new Date(), config.timezone);
           const activeProject = projects.find((p) => p.isActive);
+          const gmailLine = gmailStatus
+            ? gmailStatus.connected
+              ? `connected (${gmailStatus.email})`
+              : gmailStatus.status
+            : 'unavailable';
           const statusMsg = [
             'System status, Sir:',
             `- Local time (${localTime.timeZone}): ${localTime.formatted}`,
@@ -242,6 +261,7 @@ export async function processAuthorizedTelegramMessage(
             `- Stored memories: ${memories.length}`,
             `- Pending reminders: ${reminders.length}`,
             `- Active projects: ${projects.length}${activeProject ? ` (focused: ${activeProject.name})` : ''}`,
+            `- Gmail OAuth: ${gmailLine}`,
             `- Integrations: ${integrations
               .map((i) => `${i.name} (${i.status === 'active' ? 'available' : 'unavailable'})`)
               .join(', ')}`,
@@ -667,6 +687,93 @@ export async function processAuthorizedTelegramMessage(
             return { handled: true, action: 'command_project_error' };
           }
           break;
+        }
+
+        case 'gmail': {
+          await timeStage('supabase_user_lookup', () =>
+            storage.upsertUser(
+              {
+                telegramUserId: input.userId,
+                username: input.username,
+                firstName: input.firstName,
+              },
+              config.defaultTtsVoice,
+            ),
+          );
+
+          try {
+            if (command.action === 'invalid') {
+              await telegram.sendTextMessage(
+                input.chatId,
+                'Usage, Sir: /gmail connect, /gmail status, or /gmail disconnect',
+                input.messageId,
+              );
+              return { handled: true, action: 'command_gmail_invalid' };
+            }
+
+            if (command.action === 'connect') {
+              const started = await startGmailOAuthFlow({
+                telegramUserId: input.userId,
+                chatId: input.chatId,
+                config,
+                storage,
+              });
+              const message = [
+                'To connect your Gmail account, open this official Google authorization link, Sir:',
+                '',
+                started.authorizationUrl,
+                '',
+                'This one-time link expires in 10 minutes. Your tokens are encrypted and stored strictly on the server.',
+                'Note: Email reading, searching, sending, and deleting are not enabled yet in Module 4.',
+              ].join('\n');
+              await telegram.sendTextMessage(input.chatId, message, input.messageId);
+              logStageTiming('total_processing_time', Date.now() - totalStartedAt, {
+                action: 'command_gmail_connect',
+              });
+              return { handled: true, action: 'command_gmail_connect' };
+            }
+
+            if (command.action === 'disconnect') {
+              const result = await disconnectGmailConnection({
+                telegramUserId: input.userId,
+                config,
+                storage,
+                fetchImpl: deps.gmailFetch,
+              });
+              const reply = result.hadConnection
+                ? `Disconnected Gmail account${result.email ? ` (${result.email})` : ''}, Sir. Stored credentials were removed${result.revokedUpstream ? ' and access was revoked with Google' : ' (upstream revocation could not be confirmed; you can also remove access in your Google Account security settings)'}.`
+                : 'No Gmail account is currently connected, Sir.';
+              await telegram.sendTextMessage(input.chatId, reply, input.messageId);
+              logStageTiming('total_processing_time', Date.now() - totalStartedAt, {
+                action: 'command_gmail_disconnect',
+              });
+              return { handled: true, action: 'command_gmail_disconnect' };
+            }
+
+            const status = await getGmailPublicStatus(input.userId, config, storage);
+            await telegram.sendTextMessage(
+              input.chatId,
+              formatGmailStatusMessage(status),
+              input.messageId,
+            );
+            logStageTiming('total_processing_time', Date.now() - totalStartedAt, {
+              action: 'command_gmail_status',
+            });
+            return { handled: true, action: 'command_gmail_status' };
+          } catch (error) {
+            let msg: string;
+            if (isMissingGmailTablesError(error)) {
+              msg =
+                'Gmail OAuth tables are not set up in Supabase yet, Sir. Please run the Module 4 SQL migration from supabase/schema.sql first.';
+            } else if (error instanceof GmailOAuthConfigError) {
+              msg = `${error.message.replace(/\.$/, '')}, Sir.`;
+            } else {
+              msg =
+                'I could not complete that Gmail connection command, Sir. Please check server configuration and try again.';
+            }
+            await telegram.sendTextMessage(input.chatId, msg, input.messageId);
+            return { handled: true, action: 'command_gmail_error' };
+          }
         }
 
         case 'reminders': {

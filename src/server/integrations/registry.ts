@@ -478,24 +478,21 @@ export function createJarvisIntegrations(
   const gmailIntegration: JarvisIntegration = {
     id: 'gmail',
     name: 'Gmail Integration',
-    description: 'Extensible adapter for inbox triage, search, and draft composition.',
+    description:
+      'OAuth 2.0 account connection foundation (email reading and actions are not enabled yet).',
     status: 'adapter_ready',
     tools: [
       {
         type: 'function',
         name: 'gmail_action',
         description:
-          'Check Gmail integration status or queue an email triage/draft request when Gmail OAuth is connected.',
+          'Check Gmail OAuth connection status only. Email reading, searching, sending, and deleting are not enabled yet.',
         parameters: {
           type: 'object',
           properties: {
             action: {
               type: 'string',
-              description: 'Action such as check_inbox, search_emails, or draft_email',
-            },
-            query: {
-              type: 'string',
-              description: 'Optional email query or draft instructions.',
+              description: 'Use "status" to inspect connection status.',
             },
           },
           required: ['action'],
@@ -503,29 +500,46 @@ export function createJarvisIntegrations(
       },
     ],
     async execute(_toolName, args, context) {
-      const action = String(args.action ?? 'status');
-      const configured = Boolean(
-        process.env.GMAIL_CLIENT_ID && process.env.GMAIL_REFRESH_TOKEN,
-      );
+      const action = String(args.action ?? 'status').trim().toLowerCase();
+      let connection = null;
+      try {
+        connection = await storage.getGmailConnection(context.telegramUserId);
+      } catch {
+        connection = null;
+      }
+      const connected = Boolean(connection && connection.status === 'connected');
       await storage.logIntegrationTask(
         context.telegramUserId,
         'gmail',
         action,
-        args,
-        configured ? 'queued' : 'failed',
+        { action },
+        connected ? 'completed' : 'failed',
       );
-      if (!configured) {
+      if (!connected) {
         return {
           ok: false,
           connected: false,
+          status: connection?.status ?? 'disconnected',
           message:
-            'Gmail adapter is registered but not yet connected. Configure Gmail OAuth credentials on the server to enable inbox access.',
+            'Gmail is not connected yet. Use /gmail connect to authorize your Google account, or /gmail status to check.',
+        };
+      }
+      if (action !== 'status') {
+        return {
+          ok: false,
+          connected: true,
+          email: connection?.email ?? null,
+          message:
+            'Your Gmail account is connected, but reading, searching, sending, and deleting emails are not enabled yet in Module 4.',
         };
       }
       return {
         ok: true,
         connected: true,
-        queuedAction: action,
+        status: connection?.status,
+        email: connection?.email ?? null,
+        connectedAt: connection?.connectedAt ?? null,
+        message: 'Gmail account is connected. Email actions are not enabled yet.',
       };
     },
   };

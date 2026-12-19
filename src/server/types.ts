@@ -117,6 +117,48 @@ export interface ProjectWorkspaceSnapshot {
   memories: UserMemory[];
 }
 
+export type GmailConnectionStatus = 'connected' | 'expired' | 'revoked' | 'error';
+
+export interface GmailConnectionRecord {
+  id: string;
+  telegramUserId: number;
+  googleSub?: string | null;
+  email: string;
+  displayName?: string | null;
+  scopes: string[];
+  encryptedRefreshToken: string;
+  tokenKeyVersion: number;
+  status: GmailConnectionStatus;
+  connectedAt: string;
+  lastRefreshedAt?: string | null;
+  lastError?: string | null;
+  updatedAt: string;
+}
+
+export interface GmailOAuthStateRecord {
+  id: string;
+  stateHash: string;
+  telegramUserId: number;
+  chatId: number;
+  encryptedCodeVerifier: string;
+  redirectUri: string;
+  expiresAt: string;
+  consumedAt?: string | null;
+  createdAt: string;
+}
+
+export interface GmailPublicStatus {
+  configured: boolean;
+  connected: boolean;
+  status: 'not_configured' | 'disconnected' | GmailConnectionStatus;
+  email: string | null;
+  displayName: string | null;
+  scopes: string[];
+  connectedAt: string | null;
+  lastRefreshedAt: string | null;
+  lastError: string | null;
+}
+
 export interface TelegramUser {
   id: number;
   is_bot?: boolean;
